@@ -83,7 +83,11 @@ module.exports = function (RED) {
         }
 
         this.contamination = clampFloat(config.contamination, 0.001, 0.5, 0.1);
-        this.windowSize = clampInt(config.windowSize, 2, MAX_WINDOW_SIZE, 100);
+        // At least MIN_TRAIN_SAMPLES, as in the editor: a smaller window never
+        // trains a forest, and the z-score fallback scores a sample inside its
+        // own window, where |z| ≤ √(n−1) < 3 for n < 10 — such a node could
+        // never flag anything.
+        this.windowSize = clampInt(config.windowSize, MIN_TRAIN_SAMPLES, MAX_WINDOW_SIZE, 100);
         this.numEstimators = clampInt(config.numEstimators, 1, 10000, 100);
         this.maxSamples = clampInt(config.maxSamples, 1, 1000000, 256);
         this.outputTopic = config.outputTopic || "";
