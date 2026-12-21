@@ -11,7 +11,7 @@
     "NOTICE"
   ],
   "scripts": {
-    "test": "jest --testTimeout=10000",
+    "test": "jest --testTimeout=10000 --selectProjects unit && jest --testTimeout=10000 --selectProjects integration --runInBand",
     "test:debug-handles": "jest --testTimeout=10000 --detectOpenHandles",
     "test:coverage": "jest --testTimeout=10000 --coverage",
     "test:generate-fixtures": "node test/fixtures/generate-models.js",
