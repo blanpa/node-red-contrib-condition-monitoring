@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   opens the model, for local models and for mirrored downloads, and refuses the
   model with `EPATHFORBIDDEN`. Symlinked shards still work within the allowed
   model folders.
+- **`image-preprocess`, `vision-annotator`: interlaced PNGs are checked before
+  they are decoded.** `pngjs` inflates their image data without a limit, so a
+  small file declaring 8×8 pixels could take up hundreds of megabytes. An image
+  whose data inflates past the size its header implies is refused.
+- **`llm-analyzer`: redirects are no longer followed.** The API key header would
+  have been sent on to the new address. A 3xx answer fails the call with its
+  status and target; set the API URL to the final endpoint.
 
 ### ✨ Added
 
@@ -27,8 +34,99 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   classes); `standard` is unchanged. The editor says that the Group 3 limits of
   ISO 20816-3:2026 (machines up to 15 kW) are not included.
 
-### ♻️ Changed
+### 🐛 Fixed
 
+- **`anomaly-detector`:**
+  - Percentile no longer flags the second sample after a deploy. It waits for
+    min(Window Size, 10) samples and judges each sample against the window
+    before it.
+  - *Persist State* also saves the per-sensor windows of object payloads and the
+    hysteresis counters. A restored window is cut to the current window size.
+  - A huge glitch leaving the window no longer leaves a wrong mean or σ behind
+    for up to a whole window.
+  - The adaptive factor scales the thresholds the selected method really uses,
+    and `msg.adaptive` reports them (`adjustable: false` for Threshold and
+    Percentile). `msg.feedback` is only consumed while adaptive mode is on.
+  - *Max Groups* counts devices. Without a regime property it used to allow
+    20 times as many states (with the default *Max Regimes*).
+  - *Batch Mode* accepts the documented `[{value, timestamp}]` form.
+- **`pca-anomaly`:** the SPE limit is calibrated by cross-validation. With 30
+  sensors on a 100-sample window it flagged 10–33 % of healthy samples at a
+  nominal 0.13 %. A departure from a channel that was constant during training
+  is now reported.
+- **`signal-analyzer`:**
+  - The ISO rating of an acceleration frame covers 2–1000 Hz when the shaft
+    speed is known and below 600 r/min, so the 1X line of a slow machine counts.
+    `bandResolved` and `bandNote` say when a frame is too short for that.
+  - Long frames are buffered in linear time (seconds per message before, at
+    256k samples).
+  - A buffer saved under a larger size is cut to its newest samples.
+  - The editor shows FFT size and sampling rate in every mode that uses them.
+- **`trend-predictor`:**
+  - The robust slope uses every pair of samples. Above 50 samples it rested on
+    about 25 points.
+  - The RUL interval includes the covariance of level and slope and is wide
+    enough for the median-filtered fit.
+  - Whether `msg.timestamp` is in ms or s is decided once per stream. A device
+    uptime in ms used to turn into "seconds" after 11.6 days.
+  - A buffer saved under a larger window is cut to its newest samples.
+- **`training-data-collector`:**
+  - The split shares are scaled to 100 %, and a share of 0 % writes no file.
+  - `label`, `severity` and `timestamp` are no longer collected as features.
+  - Streaming mode writes only its stream file unless an export is requested.
+  - Exports in sub-directories can be listed and downloaded.
+- **`vision-annotator`:**
+  - A classification output that already holds probabilities is not put through
+    softmax again (0.9 / 0.05 / 0.05 read as 54 %).
+  - A one-channel segmentation mask is thresholded; it always came out as
+    class 0.
+  - An invalid skeleton is ignored with a warning instead of failing every
+    frame, and a flat list of indices is paired up.
+  - A background image that cannot be used is reported once instead of silently
+    leaving the canvas blank.
+- **`image-preprocess`:** with channel order BGR, mean and standard deviation
+  belong to the colour. Blue used to be normalised with the red values.
+- **`ml-inference`:**
+  - An update interval above 24.8 days no longer checks every millisecond.
+  - A model is loaded again when a restarted MAX server no longer has it.
+  - 64-bit integer ONNX outputs become plain numbers.
+  - A Python sidecar that dies while starting is not started again with every
+    message.
+- **Python bridge:** a deploy no longer waits up to 60 s for a stuck sidecar; it
+  is stopped after a short grace. An interpreter that dies while starting no
+  longer leaves an orphaned second one behind.
+- **HTTP bridges and MLflow:** a server that dies in the middle of a response is
+  reported as a connection error. The request used to wait forever.
+- **`llm-analyzer`:**
+  - An empty *Model* field uses the default of the selected provider instead of
+    always the Anthropic one.
+  - The JSON object is found even when bracketed text comes before it.
+  - A batch size above the buffer limit is lowered with a warning; such a batch
+    never fired.
+- **`json-source`:** arrays and objects without a simulation key are passed
+  through as constants.
+- **Example 02** uses the learning mode `incremental`.
+
+### 🔄 Changed
+
+- **`anomaly-detector`: results that existing flows may notice.**
+  - Threshold scores from the very first sample, also after a reset and for each
+    new group.
+  - With both limits set, the warning margin is a percentage of the range:
+    220–240 at 10 % warns below 222 and above 238.
+  - `msg.severity` follows the output: a sample held by the exit deadband is
+    `"warning"`, one still suppressed by *Consecutive Samples* is `"normal"`.
+    The raw verdict stays in `msg.rawAnomaly`.
+  - Only numbers and numeric strings are read. Text such as `"65 °C"`,
+    timestamps, arrays and buffers are skipped or rejected with a warning.
+- **`isolation-forest-anomaly`: the window holds at least 10 samples.** A
+  smaller one could never flag anything.
+- **`training-data-collector`: *Keep at most* counts exports, not files.** One
+  export is all files sharing its timestamp, so more files stay on disk with the
+  same setting. The export just written is never deleted.
+- **`trend-predictor`: the rate of change is the slope over the time window**,
+  not the difference between the last two samples. It reacts more smoothly;
+  check your rate threshold. `msg.rateSamples` says how many samples were used.
 - **`trend-predictor`: the Weibull model works with the asset's real age.**
   **Existing Weibull flows must now send `msg.operatingHours`** (hours since new
   or since the last replacement) with every message. Without it the node fits
@@ -48,6 +146,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 📚 Documentation
 
+- README: install the dependencies before `docker compose up`, and the second
+  port that `anomaly-detector`'s WebSocket broadcast opens.
+- `condition-monitoring-source`: the *Asset label* only names the output; every
+  asset type is simulated the same way.
 - `docs/RESEARCH-pdm-cm-followup-2.md`: second follow-up review (December
   2026) on the ten questions the October review left open.
 - The coverage of the RUL band is stated for the current interval (91 % at a
