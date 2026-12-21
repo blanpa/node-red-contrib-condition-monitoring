@@ -1,4 +1,11 @@
 <script type="text/javascript">
+    // β and η have no default: they come from the asset's own failure history.
+    // Required only while the Weibull model is the one in use.
+    function cmTrendWeibullParam(v) {
+        if (this.mode !== "rul" || this.degradationModel !== "weibull") return true;
+        return parseFloat(v) > 0;
+    }
+
     RED.nodes.registerType('trend-predictor', {
         category: 'Condition Monitoring Stats',
         color: '#9482f1',
@@ -22,8 +29,8 @@
             degradationModel: { value: "linear" },
             confidenceLevel: { value: 0.95 },
             // Weibull settings
-            weibullBeta: { value: 2.0 },
-            weibullEta: { value: 1000 },
+            weibullBeta: { value: "", validate: cmTrendWeibullParam },
+            weibullEta: { value: "", validate: cmTrendWeibullParam },
             outputTopic: { value: "" },
             debug: { value: false },
             persistState: { value: false }
@@ -220,7 +227,7 @@
                     <div class="cm-config-item">
                         <label>Confidence Level</label>
                         <input type="number" id="node-input-confidenceLevel" min="0.5" max="0.99" step="0.01" value="0.95">
-                        <div class="cm-help-text">For prediction interval (0.5-0.99)</div>
+                        <div class="cm-help-text">For the RUL interval (0.5-0.99). Linear and exponential: valid only while the present trend continues</div>
                     </div>
                     <div class="cm-config-item">
                         <label>Window Size (default: 50)</label>
@@ -235,23 +242,25 @@
                     <div class="cm-config-grid">
                         <div class="cm-config-item">
                             <label>Shape Parameter (β)</label>
-                            <input type="number" id="node-input-weibullBeta" min="0.1" max="10" step="0.1" value="2.0">
+                            <input type="number" id="node-input-weibullBeta" min="0.1" max="10" step="any" placeholder="required">
                             <div class="cm-help-text">β&lt;1: infant mortality, β=1: random, β&gt;1: wear-out</div>
                         </div>
                         <div class="cm-config-item">
                             <label>Scale Parameter (η)</label>
-                            <input type="number" id="node-input-weibullEta" min="1" step="100" value="1000">
-                            <div class="cm-help-text">Characteristic life (63.2% failure) in hours</div>
+                            <input type="number" id="node-input-weibullEta" min="0.001" step="any" placeholder="required">
+                            <div class="cm-help-text">Characteristic life (63.2% failure) in operating hours</div>
                         </div>
                     </div>
                     <div style="font-size: 10px; color: #666; margin-top: 8px;">
-                        <b>Typical values:</b> Bearings β≈2.0, Electronics β≈1.0, Fatigue β≈3.5
+                        <b>Needs <code>msg.operatingHours</code></b> (age since new or since the last replacement) with every
+                        message; without it, or without β and η, the node fits the linear model and warns once. Take β and η
+                        from your own failure records. Published bearing values for β lie at about 1.1 to 1.5.
                     </div>
                 </div>
                 
                 <div style="margin-top: 12px; padding: 10px; background: #e8f5e9; border-radius: 4px; font-size: 11px;">
                     <i class="fa fa-lightbulb" style="color: #4caf50;"></i>
-                    <strong>Output:</strong> msg.rul contains value, unit, confidence, and status (healthy/warning/critical/failed/stable/inconsistent)
+                    <strong>Output:</strong> msg.rul contains value, unit, lower/upper, confidence, and status (healthy/warning/critical/failed/stable/inconsistent)
                 </div>
             </div>
         </div>
@@ -357,6 +366,10 @@ msg.payload = {
         10× the usual sampling interval is checked against the value change across it: a data gap (the value moved
         on) counts as elapsed time, a clock step (the value continued where it left off) is treated as one ordinary
         interval — both are warned once and counted in <code>rul.intervalOutliers</code>.</dd>
+        
+        <dt>msg.operatingHours <span class="property-type">number</span></dt>
+        <dd>Operating age of the asset in hours, since new or since the last replacement. Required with every message for
+        the Weibull model in RUL mode, ignored otherwise.</dd>
         
         <dt>msg.reset <span class="property-type">boolean</span></dt>
         <dd>Set to <code>true</code> to clear history and reset calculations</dd>
@@ -478,8 +491,9 @@ msg.payload = {
     </ol>
     <p><b>Example:</b> If vibration is trending up at 0.5 mm/s per hour and threshold is 10 mm/s (current: 6 mm/s), RUL ≈ 8 hours.</p>
     <p><b>msg.rul</b> fields: <code>value</code>, <code>lower</code> / <code>upper</code> (confidence band for the
-    crossing time, delta method on the fitted level and slope at <code>confidenceLevel</code>), <code>confidence</code>
-    (R² of the fit), <code>status</code>, <code>model</code>, <code>direction</code>, <code>timeBased</code> (fitted
+    crossing time, delta method on the fitted level and slope at <code>confidenceLevel</code>; valid only while the
+    present trend continues), <code>confidence</code>
+    (R² of the fit, <code>null</code> with the Weibull model), <code>status</code>, <code>model</code>, <code>direction</code>, <code>timeBased</code> (fitted
     over the timestamps rather than the sample index), <code>timeBaseFallback</code> (the time-based fit placed the
     crossing in the past, so the window was refitted over the sample index), <code>intervalOutliers</code> (intervals
     more than 10× the usual one in the window).</p>
@@ -489,6 +503,13 @@ msg.payload = {
     the threshold, RUL ∞) and <code>inconsistent</code> (the fitted level is already past the threshold although the
     recent samples are not; <code>rul.value</code> is <code>null</code>, never negative, and the message goes to
     output 1).</p>
+    <p><b>Weibull model:</b> <code>rul.value</code> is the median remaining life, in operating time, of assets that have
+    already reached <code>msg.operatingHours</code>, for the configured β and η. <code>lower</code> / <code>upper</code>
+    hold <code>confidenceLevel</code> of the remaining lives; the uncertainty of β and η themselves is not included.
+    This is a statement about the population, not about this machine. The <b>status</b> and the output therefore still
+    follow the measured trend, whose own time to the threshold is <code>msg.weibull.trendRul</code> (ms,
+    <code>null</code> without a trend): a <code>critical</code> status next to a long Weibull life means that this
+    machine is failing early.</p>
     
     <h3>Use Cases</h3>
     <ul>

@@ -7,11 +7,15 @@ module.exports = function (RED) {
     // let a single message cost a million-element pass.
     const MAX_WINDOW_SIZE = 100000;
 
+    const MS_PER_HOUR = 3600000;
+
     // Import state persistence helper
     const persistenceHelper = require("./utils/persistence-helper");
     const { clampInt, clampFloat } = require("./utils/config-validator");
     // zScoreForConfidence: confidence level -> two-sided z
     const vibration = require("./utils/vibration");
+    // Lifetime statistics of the Weibull model
+    const weibull = require("./utils/weibull");
     // Per-group state: key resolution and the field swapper
     const groupState = require("./utils/group-state");
 
@@ -50,9 +54,10 @@ module.exports = function (RED) {
         this.degradationModel = config.degradationModel || "linear"; // linear, exponential, weibull
         this.confidenceLevel = clampFloat(config.confidenceLevel, 0.5, 0.9999, 0.95);
 
-        // Weibull settings
-        this.weibullBeta = clampFloat(config.weibullBeta, 0.01, 100, 2.0); // Shape parameter (β)
-        this.weibullEta = clampFloat(config.weibullEta, 0.001, 1e9, 1000); // Scale parameter (η) in hours
+        // Weibull settings, null when not set: both describe the asset's own
+        // failure history, so there is no value to assume for them.
+        this.weibullBeta = clampFloat(config.weibullBeta, 0.01, 100, null); // Shape parameter (β)
+        this.weibullEta = clampFloat(config.weibullEta, 0.001, 1e9, null); // Scale parameter (η) in hours
 
         // Upper bound for distinct sensor names in multi-sensor (object payload) mode.
         const MAX_SENSORS = 1000;
@@ -846,82 +851,6 @@ module.exports = function (RED) {
             };
         }
 
-        // Weibull distribution functions
-        function weibullReliability(t, beta, eta) {
-            // R(t) = exp(-(t/eta)^beta)
-            return Math.exp(-Math.pow(t / eta, beta));
-        }
-
-        function weibullHazard(t, beta, eta) {
-            // h(t) = (beta/eta) * (t/eta)^(beta-1)
-            return (beta / eta) * Math.pow(t / eta, beta - 1);
-        }
-
-        function weibullMTTF(beta, eta) {
-            // MTTF = eta * Gamma(1 + 1/beta)
-            // Approximation of Gamma function for 1 + 1/beta
-            const x = 1 + 1 / beta;
-            return eta * gammaApprox(x);
-        }
-
-        // Calculate B-Life (time at which X% of population has failed)
-        function weibullBLife(beta, eta, percentFailed) {
-            // B_x = eta * (-ln(1 - x/100))^(1/beta)
-            return eta * Math.pow(-Math.log(1 - percentFailed / 100), 1 / beta);
-        }
-
-        // Interpret Weibull beta parameter
-        function interpretBeta(beta) {
-            if (beta < 1) {
-                return {
-                    phase: "infant_mortality",
-                    trend: "decreasing failure rate",
-                    recommendation: "Check manufacturing/installation quality"
-                };
-            } else if (beta === 1) {
-                return {
-                    phase: "useful_life",
-                    trend: "constant failure rate",
-                    recommendation: "Normal maintenance schedule"
-                };
-            } else if (beta < 4) {
-                return {
-                    phase: "wear_out",
-                    trend: "increasing failure rate",
-                    recommendation: "Preventive replacement recommended"
-                };
-            } else {
-                return {
-                    phase: "rapid_wear_out",
-                    trend: "strongly increasing failure rate",
-                    recommendation: "Time-based replacement critical"
-                };
-            }
-        }
-
-        function gammaApprox(z) {
-            // Lanczos approximation for Gamma function
-            if (!Number.isFinite(z) || z <= 0) return 1; // Safe fallback for invalid inputs
-            if (z < 0.5) {
-                const sinPiZ = Math.sin(Math.PI * z);
-                if (sinPiZ === 0) return 1; // Avoid division by zero at integer values
-                return Math.PI / (sinPiZ * gammaApprox(1 - z));
-            }
-            z -= 1;
-            const g = 7;
-            const c = [
-                0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059,
-                12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7
-            ];
-            let x = c[0];
-            for (let i = 1; i < g + 2; i++) {
-                x += c[i] / (z + i);
-            }
-            const t = z + g + 0.5;
-            const result = Math.sqrt(2 * Math.PI) * Math.pow(t, z + 0.5) * Math.exp(-t) * x;
-            return Number.isFinite(result) ? result : 1;
-        }
-
         /**
          * Calculate Remaining Useful Life (RUL) with confidence intervals.
          *
@@ -937,13 +866,12 @@ module.exports = function (RED) {
          * 5. A trend only counts when the slope is statistically distinguishable
          *    from zero (|slope| > 2 standard errors) — the test is scale-free, so
          *    a slow drift on a fast-sampled signal is not mistaken for "stable"
-         * 6. Crossing time with a delta-method confidence interval, or for
-         *    "weibull" the remaining life at the equivalent age (see below)
+         * 6. Crossing time with a delta-method confidence interval
          *
          * @param {number[]} data - sensor readings (degradation indicator)
          * @param {number[]} timestamps - ms since epoch (or any monotonic counter)
          * @param {number} failureThreshold - value at which failure is defined
-         * @param {string} method - 'linear', 'exponential' or 'weibull'
+         * @param {string} method - 'linear' or 'exponential'
          * @param {number} confidenceLevel - e.g. 0.95
          * @param {string} [direction='rising'] - 'rising' or 'falling'
          * @returns {Object|null} rul / rulLower / rulUpper (timestamp units),
@@ -1137,56 +1065,7 @@ module.exports = function (RED) {
             // Mean time between samples: one step on the position axis
             const avgInterval = positions.avgInterval;
 
-            let timeToFailure, rulLower, rulUpper, weibullInfo;
             const confidence = rSquared;
-
-            if (method === "weibull") {
-                // Weibull lifetime model with the configured shape β and
-                // characteristic life η. The node does not know the asset's age,
-                // so the observed degradation fraction D (level / threshold) is
-                // read as the failed fraction F(t) = D, which gives an
-                // *equivalent age* t_eq = η·(−ln(1−D))^(1/β). The RUL is the time
-                // from there to the age at which reliability drops to 10 %.
-                const fraction = threshold > 0 ? currentLevel / threshold : NaN;
-                if (fraction > 0 && fraction < 1) {
-                    const beta = node.weibullBeta;
-                    const eta = node.weibullEta * 3600000; // hours -> ms
-                    const ageOf = function (d) {
-                        return eta * Math.pow(-Math.log(1 - d), 1 / beta);
-                    };
-                    const equivalentAge = ageOf(fraction);
-                    const targetReliability = 0.1;
-                    const timeAtTarget = eta * Math.pow(-Math.log(targetReliability), 1 / beta);
-                    timeToFailure = Math.max(0, timeAtTarget - equivalentAge);
-
-                    // Bounds from the uncertainty of the current level
-                    const dFraction = (zScore * Math.sqrt(varLevel)) / threshold;
-                    rulLower = Math.max(0, timeAtTarget - ageOf(Math.min(1 - 1e-12, fraction + dFraction)));
-                    rulUpper = Math.max(0, timeAtTarget - ageOf(Math.max(1e-12, fraction - dFraction)));
-
-                    const betaInterpretation = interpretBeta(beta);
-                    weibullInfo = {
-                        beta: beta,
-                        eta: eta,
-                        etaHours: node.weibullEta,
-                        equivalentAge: equivalentAge,
-                        currentReliability: weibullReliability(equivalentAge, beta, eta),
-                        hazardRate: weibullHazard(equivalentAge, beta, eta),
-                        mttf: weibullMTTF(beta, eta),
-                        failureMode: betaInterpretation.phase,
-                        interpretation: betaInterpretation,
-                        bLife: {
-                            B1: weibullBLife(beta, eta, 1),
-                            B5: weibullBLife(beta, eta, 5),
-                            B10: weibullBLife(beta, eta, 10),
-                            B50: weibullBLife(beta, eta, 50)
-                        }
-                    };
-                } else {
-                    // Needs a positive level below a positive threshold
-                    method = "linear";
-                }
-            }
 
             const finiteOrNull = function (v) {
                 return Number.isFinite(v) ? v : null;
@@ -1195,59 +1074,57 @@ module.exports = function (RED) {
                 return Number.isFinite(ms) ? ms / avgInterval : null;
             };
 
-            if (method !== "weibull") {
-                // Linear or exponential method: extrapolate the trend line from
-                // its lag-free current level.
-                const gap = threshold - currentLevel;
-                if (gap <= 0) {
-                    // Even over the sample index the fitted level is at or past
-                    // the threshold while the recent samples are not. A negative
-                    // RUL is not an estimate — say the model and the data disagree
-                    // instead of routing a crossing "in the past" to the critical
-                    // output.
-                    return {
-                        rul: null,
-                        rulLower: null,
-                        rulUpper: null,
-                        rulSteps: null,
-                        rulLowerSteps: null,
-                        rulUpperSteps: null,
-                        confidence: 0,
-                        confidenceLevel: effectiveConfidenceLevel,
-                        status: "inconsistent",
-                        percentDegraded: percentOf(currentLevelOriginal),
-                        degradationRate: finiteOrNull(slopeOriginal),
-                        trend: signalTrend,
-                        model: method,
-                        modelFallback: modelFallback,
-                        direction: falling ? "falling" : "rising",
-                        timeBased: positions.timeBased,
-                        timeBaseFallback: timeBaseFallback,
-                        intervalOutliers: positions.intervalOutliers,
-                        smoothedValue: finiteOrNull(smoothedCurrentValue),
-                        currentLevel: finiteOrNull(currentLevelOriginal),
-                        rawSlope: finiteOrNull(sign * linearSlopeValue),
-                        robustSlope: finiteOrNull(sign * robustSlopeValue)
-                    };
-                }
-                const stepsToFailure = gap / slope;
-                timeToFailure = stepsToFailure * avgInterval;
-
-                // Interval for the *crossing time*, not for the next observation:
-                // delta method on t = (T - level) / slope, so
-                //   var(t) = (var(level) + 2t·cov(level, slope) + t²·var(slope)) / slope².
-                // The slope term grows with the distance to the threshold, which
-                // is what makes a far-off failure genuinely more uncertain. The
-                // covariance term is positive (the level at the last sample moves
-                // with the slope) and used to be missing.
-                const varSteps =
-                    (varLevel + 2 * stepsToFailure * covLevelSlope + stepsToFailure * stepsToFailure * varSlope) /
-                    (slope * slope);
-                const marginSteps = zScore * Math.sqrt(Math.max(0, varSteps));
-
-                rulLower = (stepsToFailure - marginSteps) * avgInterval;
-                rulUpper = (stepsToFailure + marginSteps) * avgInterval;
+            // Linear or exponential method: extrapolate the trend line from
+            // its lag-free current level.
+            const gap = threshold - currentLevel;
+            if (gap <= 0) {
+                // Even over the sample index the fitted level is at or past
+                // the threshold while the recent samples are not. A negative
+                // RUL is not an estimate — say the model and the data disagree
+                // instead of routing a crossing "in the past" to the critical
+                // output.
+                return {
+                    rul: null,
+                    rulLower: null,
+                    rulUpper: null,
+                    rulSteps: null,
+                    rulLowerSteps: null,
+                    rulUpperSteps: null,
+                    confidence: 0,
+                    confidenceLevel: effectiveConfidenceLevel,
+                    status: "inconsistent",
+                    percentDegraded: percentOf(currentLevelOriginal),
+                    degradationRate: finiteOrNull(slopeOriginal),
+                    trend: signalTrend,
+                    model: method,
+                    modelFallback: modelFallback,
+                    direction: falling ? "falling" : "rising",
+                    timeBased: positions.timeBased,
+                    timeBaseFallback: timeBaseFallback,
+                    intervalOutliers: positions.intervalOutliers,
+                    smoothedValue: finiteOrNull(smoothedCurrentValue),
+                    currentLevel: finiteOrNull(currentLevelOriginal),
+                    rawSlope: finiteOrNull(sign * linearSlopeValue),
+                    robustSlope: finiteOrNull(sign * robustSlopeValue)
+                };
             }
+            const stepsToFailure = gap / slope;
+            const timeToFailure = stepsToFailure * avgInterval;
+
+            // Interval for the *crossing time*, not for the next observation:
+            // delta method on t = (T - level) / slope, so
+            //   var(t) = (var(level) + 2t·cov(level, slope) + t²·var(slope)) / slope².
+            // The slope term grows with the distance to the threshold, which
+            // is what makes a far-off failure genuinely more uncertain. The
+            // covariance term is positive (the level at the last sample moves
+            // with the slope) and used to be missing.
+            const varSteps =
+                (varLevel + 2 * stepsToFailure * covLevelSlope + stepsToFailure * stepsToFailure * varSlope) /
+                (slope * slope);
+            const marginSteps = zScore * Math.sqrt(Math.max(0, varSteps));
+
+            const rulLower = (stepsToFailure - marginSteps) * avgInterval;
+            const rulUpper = (stepsToFailure + marginSteps) * avgInterval;
 
             let status = "healthy";
             if (timeToFailure < avgInterval * 10) status = "critical";
@@ -1274,7 +1151,6 @@ module.exports = function (RED) {
                 timeBased: positions.timeBased,
                 timeBaseFallback: timeBaseFallback,
                 intervalOutliers: positions.intervalOutliers,
-                weibull: weibullInfo,
                 smoothedValue: finiteOrNull(smoothedCurrentValue),
                 currentLevel: finiteOrNull(currentLevelOriginal),
                 rawSlope: finiteOrNull(sign * linearSlopeValue),
@@ -1293,8 +1169,84 @@ module.exports = function (RED) {
             return rulResult;
         }
 
+        /**
+         * RUL with the configured degradation model.
+         *
+         * "linear" and "exponential" extrapolate the measured trend. "weibull"
+         * takes the remaining life from the lifetime distribution instead: what
+         * assets that have reached this operating age still have ahead of them.
+         * It knows the population, not this machine, so the status keeps
+         * following the measured trend (as for the other models) and the
+         * crossing time of that trend is reported as `weibull.trendRul`.
+         *
+         * @param {number|null} ageMs - operating age in ms, null when unknown
+         * @returns {Object|null} see calculateRUL; `weibull` with the Weibull model
+         */
+        function estimateRUL(data, timestamps, failureThreshold, direction, ageMs) {
+            const isWeibull = node.degradationModel === "weibull";
+            const result = calculateRUL(
+                data,
+                timestamps,
+                failureThreshold,
+                isWeibull ? "linear" : node.degradationModel,
+                node.confidenceLevel,
+                direction
+            );
+            if (!isWeibull || !result) return result;
+
+            const missing =
+                node.weibullBeta === null || node.weibullEta === null
+                    ? "Weibull model needs the shape β and the characteristic life η of the asset"
+                    : ageMs === null
+                      ? "Weibull model needs the operating age in hours in msg.operatingHours"
+                      : null;
+            if (missing) {
+                result.modelFallback = missing + " - fitted linear instead";
+                warnOnce("weibull-fallback", "RUL: " + result.modelFallback);
+                return result;
+            }
+
+            result.model = "weibull";
+            if (result.status === "failed") return result;
+
+            const beta = node.weibullBeta;
+            const eta = node.weibullEta * MS_PER_HOUR;
+            const life = weibull.remainingLife(ageMs, beta, eta, node.confidenceLevel);
+            const avgInterval = samplePositions(timestamps, data).avgInterval;
+            const betaInterpretation = weibull.interpretBeta(beta);
+            return Object.assign(result, {
+                rul: life.median,
+                rulLower: life.lower,
+                rulUpper: life.upper,
+                rulSteps: life.median / avgInterval,
+                rulLowerSteps: life.lower / avgInterval,
+                rulUpperSteps: life.upper / avgInterval,
+                // R² rates the trend line, which this estimate does not use
+                confidence: null,
+                confidenceLevel: node.confidenceLevel,
+                weibull: {
+                    beta: beta,
+                    eta: eta,
+                    etaHours: node.weibullEta,
+                    age: ageMs,
+                    trendRul: Number.isFinite(result.rul) ? result.rul : null,
+                    currentReliability: weibull.reliability(ageMs, beta, eta),
+                    hazardRate: weibull.hazard(ageMs, beta, eta),
+                    mttf: weibull.mttf(beta, eta),
+                    failureMode: betaInterpretation.phase,
+                    interpretation: betaInterpretation,
+                    bLife: {
+                        B1: weibull.bLife(beta, eta, 1),
+                        B5: weibull.bLife(beta, eta, 5),
+                        B10: weibull.bLife(beta, eta, 10),
+                        B50: weibull.bLife(beta, eta, 50)
+                    }
+                }
+            });
+        }
+
         // Process RUL mode with configurable thresholds (for msg.config override)
-        function processRULWithConfig(msg, value, timestamp, failureThreshold, warningThreshold, direction) {
+        function processRULWithConfig(msg, value, timestamp, failureThreshold, warningThreshold, direction, ageMs) {
             node.buffer.push(value);
             node.timestamps.push(timestamp);
 
@@ -1318,14 +1270,7 @@ module.exports = function (RED) {
                 return null;
             }
 
-            const rulResult = calculateRUL(
-                node.buffer,
-                node.timestamps,
-                failureThreshold,
-                node.degradationModel,
-                node.confidenceLevel,
-                direction
-            );
+            const rulResult = estimateRUL(node.buffer, node.timestamps, failureThreshold, direction, ageMs);
 
             if (!rulResult) return null;
 
@@ -1357,7 +1302,8 @@ module.exports = function (RED) {
                     status: rulResult.status,
                     model: rulResult.model,
                     // why the configured model was not used (exponential on
-                    // non-positive data), null when it was
+                    // non-positive data, Weibull without β, η or the operating
+                    // age), null when it was
                     modelFallback: rulResult.modelFallback || null,
                     direction: rulResult.direction,
                     // How the time axis was built: over the timestamps, or over the
@@ -1403,14 +1349,14 @@ module.exports = function (RED) {
                     ? "RUL: inconsistent (fit past threshold)"
                     : rulResult.rul === Infinity
                       ? "RUL: ∞ (stable)"
-                      : rulResult.rul === 0
+                      : rulResult.status === "failed"
                         ? "FAILED"
                         : "RUL: " +
                           rulValue.toFixed(1) +
                           unitLabel +
-                          " (" +
-                          (rulResult.confidence * 100).toFixed(0) +
-                          "%)";
+                          (rulResult.confidence === null
+                              ? " (Weibull)"
+                              : " (" + (rulResult.confidence * 100).toFixed(0) + "%)");
 
             node.status({
                 fill: statusColor,
@@ -1829,13 +1775,12 @@ module.exports = function (RED) {
                     node.sensorPrevious[sensorName] = { value: value, timestamp: timestamp };
                 } else if (active.mode === "rul") {
                     if (node.sensorBuffers[sensorName].length >= 5 && active.failureThreshold !== null) {
-                        const rul = calculateRUL(
+                        const rul = estimateRUL(
                             node.sensorBuffers[sensorName],
                             node.sensorTimestamps[sensorName],
                             active.failureThreshold,
-                            node.degradationModel,
-                            node.confidenceLevel,
-                            active.direction
+                            active.direction,
+                            active.ageMs
                         );
                         sensorResult = {
                             value: value,
@@ -1961,6 +1906,11 @@ module.exports = function (RED) {
 
                 const timestamp = resolveTimestamp(msg.timestamp);
 
+                // Operating age for the Weibull model; anything but a number of
+                // hours >= 0 counts as not given.
+                const operatingHours = toFiniteNumber(msg.operatingHours);
+                const ageMs = operatingHours !== null && operatingHours >= 0 ? operatingHours * MS_PER_HOUR : null;
+
                 // Check if payload is JSON object (multi-sensor mode)
                 if (typeof msg.payload === "object" && msg.payload !== null && !Array.isArray(msg.payload)) {
                     processMultiSensorInput(msg, msg.payload, send, timestamp, {
@@ -1969,7 +1919,8 @@ module.exports = function (RED) {
                         predictionSteps: activePredictionSteps,
                         rocThreshold: activeRocThreshold,
                         failureThreshold: activeFailureThreshold,
-                        direction: activeDirection
+                        direction: activeDirection,
+                        ageMs: ageMs
                     });
                     done();
                     return;
@@ -1996,7 +1947,8 @@ module.exports = function (RED) {
                         timestamp,
                         activeFailureThreshold,
                         activeWarningThreshold,
-                        activeDirection
+                        activeDirection,
+                        ageMs
                     );
                 }
 

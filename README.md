@@ -402,7 +402,8 @@ pump-03/vibration ─┘    groupBy: "topic"
 - Tracks threshold exceedance per sensor
 
 **Weibull Analysis:**
-- Weibull remaining life from the configured shape β and characteristic life η (equivalent-age method)
+- Remaining life of assets that have reached the current operating age (`msg.operatingHours`), from your own shape β and characteristic life η, as median and interval
+- Status and routing still follow the measured trend, so a machine that fails early is not hidden by the statistics
 - **B-Life calculation** (B1, B5, B10, B50) - time when X% have failed
 - Failure mode classification (infant_mortality, useful_life, wear_out, rapid_wear_out)
 - MTTF calculation

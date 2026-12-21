@@ -42,7 +42,8 @@ Before committing/pushing, the changes must pass the same gates CI enforces:
   map, field swapper — use it, don't hand-roll another copy),
   `signal-processing.js` (the signal-analyzer's FFT / filters / cepstrum /
   diagnosis rules as pure functions), `vibration.js` (ISO severity tables,
-  bearing geometry), `seeded-random.js`, `json-http-client.js` (request + retry
+  bearing geometry), `weibull.js` (lifetime statistics of the trend-predictor),
+  `seeded-random.js`, `json-http-client.js` (request + retry
   shared by the HTTP bridges).
 - **Non-node runtime modules** in `nodes/` (not registered, used by nodes):
   `websocket-manager.js`, `state-persistence.js`, `python-bridge-manager.js`,

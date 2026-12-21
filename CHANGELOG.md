@@ -27,6 +27,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   classes); `standard` is unchanged. The editor says that the Group 3 limits of
   ISO 20816-3:2026 (machines up to 15 kW) are not included.
 
+### ♻️ Changed
+
+- **`trend-predictor`: the Weibull model works with the asset's real age.**
+  **Existing Weibull flows must now send `msg.operatingHours`** (hours since new
+  or since the last replacement) with every message. Without it the node fits
+  the linear model, says so in `rul.modelFallback` and warns once. The former
+  version read `level / threshold` as the failed share of the population and
+  derived an age from it; no source supports that step.
+  - `rul.value` is the median remaining life of assets that have reached this
+    age, and `lower` / `upper` enclose `confidenceLevel` of the remaining lives.
+    It used to be the distance to the age at which 90 % have failed.
+  - Status and output follow the measured trend, whose time to the threshold is
+    the new `weibull.trendRul`. An asset without a trend no longer gets an
+    infinite RUL from this model.
+  - `weibull.age` replaces `weibull.equivalentAge`; `rul.confidence` is `null`
+    (R² of the trend line says nothing about this estimate).
+  - β and η have no default any more (formerly 2.0 and 1000 h). Saved nodes keep
+    their stored values: check that these are yours and not the old defaults.
+
 ### 📚 Documentation
 
 - The coverage of the RUL band is stated for the current interval (91 % at a
