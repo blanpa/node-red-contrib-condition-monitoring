@@ -28,6 +28,11 @@ module.exports = function (RED) {
     // (~1e-30). A limit of exactly zero would turn that rounding noise into
     // alarms, so the limit never drops below this (standardised units squared).
     const SPE_LIMIT_FLOOR = 1e-8;
+    // Eigenvalues below this share of the largest one carry no variance
+    // (rounding noise of a flat channel); such directions are never retained.
+    const EIGEN_TOLERANCE = 1e-10;
+    // Folds of the cross-validation that calibrates the SPE limit.
+    const CV_FOLDS = 5;
 
     function PcaAnomalyNode(config) {
         RED.nodes.createNode(this, config);
@@ -104,6 +109,7 @@ module.exports = function (RED) {
                 cumulativeVariance: null,
                 t2Threshold: null,
                 speThreshold: null,
+                speScale: 1, // out-of-sample correction of the SPE limit (see finalizeModel)
                 trainedOn: 0, // samples the current model was fitted on
                 sinceTrain: 0, // normal samples accepted since that fit
                 fullWindowFit: false
@@ -149,26 +155,17 @@ module.exports = function (RED) {
         // cached eigen-decomposition, component count and control limits. The
         // limits are a pure function of the model and the configured threshold,
         // so they are recomputed on restore instead of being trusted from disk.
-        function finalizeModel(state, trainedOn) {
+        function finalizeModel(state, trainedOn, standardizedData, savedSpeScale) {
             const model = state.pcaModel;
             state.eigenvalues = model.getEigenvalues();
             // U has one row per feature and one column per component. (ml-pca's
             // getLoadings() returns the transpose — rows are components.)
             state.eigenvectors = model.getEigenvectors().to2DArray();
-            state.cumulativeVariance = model.getCumulativeVariance();
+            // Computed here rather than taken from ml-pca, which divides by the
+            // total variance and returns NaN when it is 0 (every channel flat).
+            state.cumulativeVariance = cumulativeShares(state.eigenvalues);
 
-            const nFeatures = state.eigenvectors.length;
-            let k = node.nComponents;
-            if (node.autoComponents) {
-                k = state.cumulativeVariance.length;
-                for (let i = 0; i < state.cumulativeVariance.length; i++) {
-                    if (state.cumulativeVariance[i] >= node.varianceThreshold) {
-                        k = i + 1;
-                        break;
-                    }
-                }
-            }
-            k = Math.max(1, Math.min(k, nFeatures, state.eigenvalues.length));
+            const k = selectComponents(state.eigenvalues, state.cumulativeVariance, state.eigenvectors);
             state.nComponents = k;
             state.trainedOn = trainedOn;
 
@@ -179,9 +176,12 @@ module.exports = function (RED) {
             // follows a scaled F distribution; it only approaches chi-squared
             // with k degrees of freedom for large n. The chi-squared limit is
             // the fallback when n is too small for the F limit to exist.
-            state.t2Threshold = hotellingLimitFromZ(k, trainedOn, node.threshold);
+            // With no retained component (a flat baseline) T² is always 0;
+            // the limit of one component keeps it finite and meaningless.
+            const kT2 = Math.max(1, k);
+            state.t2Threshold = hotellingLimitFromZ(kT2, trainedOn, node.threshold);
             if (!Number.isFinite(state.t2Threshold)) {
-                state.t2Threshold = chiSquaredQuantileFromZ(k, node.threshold);
+                state.t2Threshold = chiSquaredQuantileFromZ(kT2, node.threshold);
                 debugLog("Only " + trainedOn + " samples for " + k + " components: T² limit falls back to chi-squared");
             }
 
@@ -200,7 +200,132 @@ module.exports = function (RED) {
             if (theta2 > 0) {
                 speLimit = (theta2 / theta1) * chiSquaredQuantileFromZ((theta1 * theta1) / theta2, node.threshold);
             }
+
+            // Out-of-sample correction (see crossValidatedSpe). The discarded
+            // in-sample eigenvalues underestimate the residual variance of a
+            // NEW sample — badly once the sensor count is not small against
+            // the window (30 sensors on a 100-sample window alarmed on 10–33 %
+            // of healthy samples at a nominal 0.13 %). The Box limit is scaled
+            // by the ratio of the cross-validated mean SPE to θ1, its in-sample
+            // mean; it is never tightened (scale ≥ 1). A restored model reuses
+            // the scale it was fitted with (older blobs without one are
+            // recalibrated on the restored window).
+            let speScale = 1;
+            const hasBoxLimit = theta1 > 0 && speLimit > 0;
+            if (hasBoxLimit && Number.isFinite(savedSpeScale) && savedSpeScale >= 1) {
+                // Restored model: the scale it was calibrated with
+                speScale = savedSpeScale;
+                speLimit *= speScale;
+            } else {
+                const cv = standardizedData ? crossValidatedSpe(standardizedData, k) : null;
+                if (cv && cv.mean > 0) {
+                    if (hasBoxLimit) {
+                        speScale = Math.max(1, cv.mean / theta1);
+                        speLimit *= speScale;
+                    } else {
+                        // No in-sample residual variance at all (k reached the
+                        // rank of the window, e.g. more sensors than samples):
+                        // fit g·χ²(h) to the held-out SPE moments instead
+                        // (Nomikos & MacGregor). Recomputed on restore.
+                        speLimit = cv.variance > 0 ? momentMatchedLimit(cv.mean, cv.variance) : 3 * cv.mean;
+                    }
+                }
+            }
+            state.speScale = speScale;
             state.speThreshold = Math.max(speLimit, SPE_LIMIT_FLOOR);
+        }
+
+        // Cumulative explained-variance shares; a flat baseline (total
+        // variance 0) has nothing left to explain, so every share is 1.
+        function cumulativeShares(eigenvalues) {
+            let total = 0;
+            for (let i = 0; i < eigenvalues.length; i++) total += Math.max(0, eigenvalues[i]);
+            let acc = 0;
+            return eigenvalues.map(function (ev) {
+                acc += Math.max(0, ev);
+                return total > 0 ? acc / total : 1;
+            });
+        }
+
+        // Number of retained components. Directions without variance
+        // (eigenvalue ≈ 0: constant channels, or more sensors than samples)
+        // are never retained: they belong to the residual, where any
+        // departure from the flat training baseline shows up as SPE. When
+        // every channel was flat this is 0 and SPE is the whole deviation.
+        function selectComponents(eigenvalues, cumulative, eigenvectors) {
+            const largest = eigenvalues.length > 0 ? Math.max(0, eigenvalues[0]) : 0;
+            let informative = 0;
+            while (
+                informative < eigenvalues.length &&
+                eigenvalues[informative] > Math.max(EIGEN_TOLERANCE * largest, Number.MIN_VALUE)
+            ) {
+                informative++;
+            }
+            let k = node.nComponents;
+            if (node.autoComponents) {
+                k = cumulative.length;
+                for (let i = 0; i < cumulative.length; i++) {
+                    if (cumulative[i] >= node.varianceThreshold) {
+                        k = i + 1;
+                        break;
+                    }
+                }
+            }
+            const columns = eigenvectors.length > 0 ? eigenvectors[0].length : 0;
+            return Math.max(0, Math.min(k, informative, columns));
+        }
+
+        // SPE of every training sample against a model fitted WITHOUT it:
+        // CV_FOLDS-fold cross-validation over interleaved folds (sample i
+        // in fold i mod CV_FOLDS, so slow drift spreads over all folds), each
+        // fold fitted with the same standardisation and the same number of
+        // components as the final model. Costs CV_FOLDS extra decompositions
+        // per (re)fit — refits happen once per windowSize samples. Returns
+        // null when there are too few samples to hold any out.
+        function crossValidatedSpe(data, k) {
+            const n = data.length;
+            if (n < 2 * CV_FOLDS) return null;
+            const p = data[0].length;
+            let sum = 0;
+            let sumSq = 0;
+            let count = 0;
+            for (let f = 0; f < CV_FOLDS; f++) {
+                const train = [];
+                const test = [];
+                for (let i = 0; i < n; i++) (i % CV_FOLDS === f ? test : train).push(data[i]);
+                let U;
+                try {
+                    U = new PCA(train, { center: false, scale: false }).getEigenvectors().to2DArray();
+                } catch (err) {
+                    return null;
+                }
+                const kf = Math.min(k, U.length > 0 ? U[0].length : 0);
+                for (let t = 0; t < test.length; t++) {
+                    const x = test[t];
+                    const scores = new Array(kf).fill(0);
+                    for (let i = 0; i < kf; i++) {
+                        for (let j = 0; j < p; j++) scores[i] += x[j] * U[j][i];
+                    }
+                    let spe = 0;
+                    for (let j = 0; j < p; j++) {
+                        let r = 0;
+                        for (let i = 0; i < kf; i++) r += scores[i] * U[j][i];
+                        spe += (x[j] - r) * (x[j] - r);
+                    }
+                    sum += spe;
+                    sumSq += spe * spe;
+                    count++;
+                }
+            }
+            const mean = sum / count;
+            return { mean: mean, variance: Math.max(0, sumSq / count - mean * mean) };
+        }
+
+        // g·χ²(h) limit with g = v / 2m and h = 2m² / v (moment matching).
+        function momentMatchedLimit(mean, variance) {
+            const g = variance / (2 * mean);
+            const h = (2 * mean * mean) / variance;
+            return g * chiSquaredQuantileFromZ(h, node.threshold);
         }
 
         // Initialize state persistence using helper.
@@ -232,13 +357,16 @@ module.exports = function (RED) {
                     }
                     const rawBuffer = Array.isArray(entry.dataBuffer) ? entry.dataBuffer : [];
                     const target = getGroupState(key);
-                    target.dataBuffer = rawBuffer
+                    const restoredBuffer = rawBuffer
                         .filter(function (d) {
                             return d && Array.isArray(d.values);
                         })
                         .map(function (d) {
                             return { timestamp: d.timestamp, values: d.values };
                         });
+                    // Newest windowSize samples only: the window may have been
+                    // made smaller since the state was saved.
+                    target.dataBuffer = restoredBuffer.slice(Math.max(0, restoredBuffer.length - node.windowSize));
 
                     if (Array.isArray(entry.featureNames)) {
                         target.featureNames = entry.featureNames;
@@ -258,7 +386,21 @@ module.exports = function (RED) {
                             target.pcaModel = PCA.load(entry.pcaModelJSON);
                             target.mean = entry.mean;
                             target.stdDev = entry.stdDev;
-                            finalizeModel(target, entry.trainedOn || target.dataBuffer.length || node.windowSize);
+                            // The restored window, for recalibrating the SPE
+                            // limit when the blob carries no saved scale.
+                            const restoredData = target.dataBuffer
+                                .filter(function (d) {
+                                    return d.values.length === entry.mean.length;
+                                })
+                                .map(function (d) {
+                                    return standardizeSample(d.values, entry.mean, entry.stdDev);
+                                });
+                            finalizeModel(
+                                target,
+                                entry.trainedOn || target.dataBuffer.length || node.windowSize,
+                                restoredData.length > 0 ? restoredData : null,
+                                entry.speScale
+                            );
                             target.isTrained = true;
                             restoredModels++;
                         } catch (err) {
@@ -310,6 +452,7 @@ module.exports = function (RED) {
                         pcaModelJSON: state.isTrained && state.pcaModel ? state.pcaModel.toJSON() : null,
                         isTrained: state.isTrained,
                         trainedOn: state.trainedOn,
+                        speScale: state.speScale,
                         sinceTrain: state.sinceTrain,
                         fullWindowFit: state.fullWindowFit
                     };
@@ -402,7 +545,7 @@ module.exports = function (RED) {
             state.pcaModel = model;
             state.mean = mean;
             state.stdDev = stdDev;
-            finalizeModel(state, data.length);
+            finalizeModel(state, data.length, standardizedData);
             state.isTrained = true;
             state.sinceTrain = 0;
             if (data.length >= node.windowSize) {
@@ -415,7 +558,7 @@ module.exports = function (RED) {
                     " samples: " +
                     state.nComponents +
                     " components (" +
-                    (state.cumulativeVariance[state.nComponents - 1] * 100).toFixed(1) +
+                    (explainedVariance(state) * 100).toFixed(1) +
                     "% variance), T² limit: " +
                     state.t2Threshold.toFixed(4) +
                     ", SPE limit: " +
@@ -426,6 +569,14 @@ module.exports = function (RED) {
             persistCurrentState();
 
             return true;
+        }
+
+        // Share of the training variance the retained components explain
+        // (1 for a flat baseline: there was no variance to explain).
+        function explainedVariance(state) {
+            const k = state.nComponents;
+            if (k > 0) return state.cumulativeVariance[k - 1];
+            return state.cumulativeVariance.length > 0 && state.cumulativeVariance[0] === 1 ? 1 : 0;
         }
 
         // Calculate T² and SPE statistics for a standardized sample
@@ -733,7 +884,7 @@ module.exports = function (RED) {
                 });
 
                 // Explained variance of the retained components
-                const explainedVarianceRatio = state.cumulativeVariance[state.nComponents - 1];
+                const explainedVarianceRatio = explainedVariance(state);
 
                 // Build output message
                 const outputMsg = {

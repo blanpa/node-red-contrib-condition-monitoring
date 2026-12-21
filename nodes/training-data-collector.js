@@ -88,21 +88,31 @@ module.exports = function (RED) {
     // / splitTest); a `splitRatio` object ({train,val,test} as 0..1 fractions)
     // is accepted too and wins when present. Previously only `splitRatio` was
     // read — which the editor never saves — so every flow silently got 80/10/10.
+    //
+    // The three parts are scaled so they add up to 1: 70/20/0 means 7:2:0
+    // (77.8 % / 22.2 % / 0 %), not "the missing 10 % go to test". `sum` is
+    // the configured total (1 = already consistent) so the node can say so.
+    // All three 0 means "no split": everything goes to train.
     function normalizeSplitRatio(config) {
         const fallback = { train: 0.8, val: 0.1, test: 0.1 };
         const raw = config.splitRatio;
+        let ratio;
         if (raw && typeof raw === "object") {
-            return {
+            ratio = {
                 train: clampFloat(raw.train, 0, 1, fallback.train),
                 val: clampFloat(raw.val, 0, 1, fallback.val),
                 test: clampFloat(raw.test, 0, 1, fallback.test)
             };
+        } else {
+            ratio = {
+                train: clampFloat(config.splitTrain, 0, 100, fallback.train * 100) / 100,
+                val: clampFloat(config.splitVal, 0, 100, fallback.val * 100) / 100,
+                test: clampFloat(config.splitTest, 0, 100, fallback.test * 100) / 100
+            };
         }
-        return {
-            train: clampFloat(config.splitTrain, 0, 100, fallback.train * 100) / 100,
-            val: clampFloat(config.splitVal, 0, 100, fallback.val * 100) / 100,
-            test: clampFloat(config.splitTest, 0, 100, fallback.test * 100) / 100
-        };
+        const sum = ratio.train + ratio.val + ratio.test;
+        if (!(sum > 0)) return { train: 1, val: 0, test: 0, sum: 0 };
+        return { train: ratio.train / sum, val: ratio.val / sum, test: ratio.test / sum, sum: sum };
     }
 
     /**
@@ -150,6 +160,16 @@ module.exports = function (RED) {
         this.rulUnit = config.rulUnit || "samples"; // samples, seconds, hours, days
         this.defaultLabel = config.defaultLabel || "normal";
 
+        // Payload keys never auto-detected as features (featureSource
+        // "payload"): the export's own label / severity / timestamp columns,
+        // plus the payload key a "payload.<key>" label or severity field
+        // points at.
+        const nonFeatureKeys = new Set(["label", "severity", "timestamp"]);
+        [this.labelField, this.severityField].forEach(function (field) {
+            const parts = String(field).split(".");
+            if (parts[0] === "payload" && parts[1]) nonFeatureKeys.add(parts[1]);
+        });
+
         // Buffer settings
         this.bufferSize = clampInt(config.bufferSize, 1, 10000000, 1000);
         this.windowSize = clampInt(config.windowSize, 2, MAX_WINDOW_SIZE, 100); // For timeseries mode
@@ -161,6 +181,21 @@ module.exports = function (RED) {
         this.compressionEnabled = config.compressionEnabled !== false;
         this.compressionThreshold = clampInt(config.compressionThreshold, 1, 100000000, 10000); // Samples before compression
         this.splitRatio = normalizeSplitRatio(config);
+        if (Math.abs(this.splitRatio.sum - 1) > 1e-6) {
+            const pct = (r) => Math.round(r * 1000) / 10 + "%";
+            node.warn(
+                this.splitRatio.sum > 0
+                    ? "Train/val/test split adds up to " +
+                          pct(this.splitRatio.sum) +
+                          ", scaled to " +
+                          pct(this.splitRatio.train) +
+                          " / " +
+                          pct(this.splitRatio.val) +
+                          " / " +
+                          pct(this.splitRatio.test)
+                    : "Train/val/test split is 0/0/0; every sample goes to a single train file"
+            );
+        }
         this.shuffleOnExport = config.shuffleOnExport !== false;
         this.includeMetadata = config.includeMetadata !== false;
 
@@ -282,6 +317,10 @@ module.exports = function (RED) {
                 });
             } else if (node.isPaused) {
                 node.status({ fill: "yellow", shape: "ring", text: "paused - " + node.dataBuffer.length + " samples" });
+            } else if (node.mode === "streaming") {
+                // The in-memory buffer is only a rolling window here; it being
+                // "full" is the normal state, not a pending export.
+                node.status({ fill: "green", shape: "dot", text: "streaming - " + node.sampleCount + " samples" });
             } else if (node.dataBuffer.length >= node.bufferSize) {
                 node.status({ fill: "yellow", shape: "dot", text: "buffer full - " + node.dataBuffer.length });
             } else {
@@ -383,6 +422,26 @@ module.exports = function (RED) {
             }
         }
 
+        // Short, never-throwing rendering of a value for a warning:
+        // JSON.stringify returns undefined for undefined / functions and
+        // throws for BigInt or circular objects.
+        function previewValue(v) {
+            let text;
+            try {
+                text = JSON.stringify(v);
+            } catch (err) {
+                text = undefined;
+            }
+            if (typeof text !== "string") {
+                try {
+                    text = String(v);
+                } catch (err) {
+                    text = typeof v;
+                }
+            }
+            return text.substring(0, 50);
+        }
+
         let parseWarned = false;
         function safeParseFloat(v, fieldName) {
             // A date-shaped string is not a number, even though parseFloat
@@ -394,7 +453,7 @@ module.exports = function (RED) {
                         "Non-numeric value in training data" +
                             (fieldName ? " (field: " + fieldName + ")" : "") +
                             ": " +
-                            JSON.stringify(v).substring(0, 50) +
+                            previewValue(v) +
                             " — replaced with 0"
                     );
                     parseWarned = true;
@@ -444,6 +503,11 @@ module.exports = function (RED) {
                     });
                 } else if (typeof msg.payload === "object" && msg.payload !== null) {
                     Object.keys(msg.payload).forEach(function (key) {
+                        // The label, the severity and a timestamp are not
+                        // features: collecting them leaks the target into the
+                        // inputs and duplicates the label/severity/timestamp
+                        // columns of the export.
+                        if (nonFeatureKeys.has(key)) return;
                         const val = msg.payload[key];
                         if (
                             typeof val === "number" ||
@@ -638,13 +702,21 @@ module.exports = function (RED) {
             const shuffled = node.shuffleOnExport ? shuffleArray(data) : data;
             const total = shuffled.length;
 
-            const trainSize = Math.floor(total * ratio.train);
-            const valSize = Math.floor(total * ratio.val);
+            // Train and val are rounded down; the rounding remainder goes to
+            // test — but only when test is part of the split at all, otherwise
+            // to train. (The epsilon keeps e.g. 100 * 0.29 = 28.999… at 29.)
+            const trainSize = Math.floor(total * ratio.train + 1e-9);
+            let valSize = Math.floor(total * ratio.val + 1e-9);
+            let trainEnd = trainSize;
+            if (!(ratio.test > 0)) {
+                if (ratio.train > 0) trainEnd = total - valSize;
+                else valSize = total - trainSize;
+            }
 
             return {
-                train: shuffled.slice(0, trainSize),
-                val: shuffled.slice(trainSize, trainSize + valSize),
-                test: shuffled.slice(trainSize + valSize)
+                train: shuffled.slice(0, trainEnd),
+                val: shuffled.slice(trainEnd, trainEnd + valSize),
+                test: shuffled.slice(trainEnd + valSize)
             };
         }
 
@@ -895,41 +967,67 @@ module.exports = function (RED) {
             return "s3://" + node.s3Bucket + "/" + node.s3Prefix + s3Key;
         }
 
-        // Files this node produced for this dataset: timestamped exports
-        // (incl. split / metadata / .gz variants) and rotated stream files —
-        // never the live <dataset>_stream.jsonl, never another dataset's files.
-        function isOwnDatasetFile(name) {
+        // Retention unit of a file of this node's dataset: the export stem
+        // <dataset>_<stamp>[_seq] shared by all files of one export (the
+        // train / val / test splits and the metadata, .gz or not), or the stem
+        // of a rotated stream file <dataset>_stream_<stamp>[_seq]. null for
+        // anything else — never the live <dataset>_stream.jsonl, never another
+        // dataset's files.
+        const OWN_FILE_RE =
+            /^((?:stream_)?(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d{3})?)(?:_(\d+))?)(?:_train|_val|_test|_metadata)?\.(?:csv|jsonl|json)(?:\.gz)?$/;
+        function retentionUnit(name) {
             const prefix = node.datasetName + "_";
-            if (!name.startsWith(prefix)) return false;
-            const rest = name.slice(prefix.length);
-            return /^(stream_)?\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(-\d{3})?(_\d+)?(_train|_val|_test|_metadata)?\.(csv|jsonl|json)(\.gz)?$/.test(
-                rest
-            );
+            if (!name.startsWith(prefix)) return null;
+            const m = OWN_FILE_RE.exec(name.slice(prefix.length));
+            return m ? { unit: prefix + m[1], stamp: m[2], seq: m[3] ? Number(m[3]) : 0 } : null;
         }
 
-        // Retention: with maxFiles > 0, delete this dataset's oldest files so
-        // at most maxFiles remain. Best effort — never fails an export.
-        async function pruneOldFiles() {
+        // Retention: with maxFiles > 0, keep at most maxFiles exports of this
+        // dataset (one export = all files sharing its stem; each rotated
+        // stream file is one export of its own) and delete the oldest ones,
+        // ordered by the timestamp in their name. `keepUnit` — the export
+        // just written — is never deleted. Best effort — never fails an export.
+        async function pruneOldFiles(keepUnit) {
             if (!(node.maxFiles > 0)) return;
             try {
                 const dir = getOutputDir();
-                const names = (await fs.promises.readdir(dir)).filter(isOwnDatasetFile);
-                if (names.length <= node.maxFiles) return;
-                const entries = [];
-                for (const name of names) {
+                const units = new Map();
+                for (const name of await fs.promises.readdir(dir)) {
+                    const own = retentionUnit(name);
+                    if (!own) continue;
                     const filePath = safeDataPath(RED, path.join(dir, name));
                     const stat = await fs.promises.stat(filePath);
-                    if (stat.isFile()) entries.push({ filePath: filePath, name: name, mtime: stat.mtimeMs });
+                    if (!stat.isFile()) continue;
+                    if (!units.has(own.unit)) units.set(own.unit, Object.assign(own, { files: [] }));
+                    units.get(own.unit).files.push(filePath);
                 }
-                entries.sort(function (a, b) {
-                    return a.mtime - b.mtime || (a.name < b.name ? -1 : 1);
-                });
-                const excess = entries.slice(0, Math.max(0, entries.length - node.maxFiles));
-                for (const entry of excess) {
-                    await fs.promises.unlink(entry.filePath);
+                if (units.size <= node.maxFiles) return;
+                const candidates = Array.from(units.values())
+                    .filter(function (u) {
+                        return u.unit !== keepUnit;
+                    })
+                    .sort(function (a, b) {
+                        if (a.stamp !== b.stamp) return a.stamp < b.stamp ? -1 : 1;
+                        return a.seq - b.seq || (a.unit < b.unit ? -1 : 1);
+                    });
+                const excess = candidates.slice(0, units.size - node.maxFiles);
+                let removedFiles = 0;
+                for (const u of excess) {
+                    for (const filePath of u.files) {
+                        await fs.promises.unlink(filePath);
+                        removedFiles++;
+                    }
                 }
                 if (excess.length > 0) {
-                    node.log("Retention: removed " + excess.length + " old file(s) (maxFiles=" + node.maxFiles + ")");
+                    node.log(
+                        "Retention: removed " +
+                            excess.length +
+                            " old export(s), " +
+                            removedFiles +
+                            " file(s) (maxFiles=" +
+                            node.maxFiles +
+                            ")"
+                    );
                 }
             } catch (err) {
                 node.warn("Retention cleanup failed: " + err.message);
@@ -953,17 +1051,14 @@ module.exports = function (RED) {
                     }
                     const limit = node.maxStreamFileMB * 1024 * 1024;
                     if (limit > 0 && streamBytes > 0 && streamBytes + bytes > limit) {
-                        const rotated = safeDataPath(
-                            RED,
-                            path.join(
-                                outputDir,
-                                nextExportStem().replace(node.datasetName + "_", node.datasetName + "_stream_") +
-                                    ".jsonl"
-                            )
+                        const rotatedStem = nextExportStem().replace(
+                            node.datasetName + "_",
+                            node.datasetName + "_stream_"
                         );
+                        const rotated = safeDataPath(RED, path.join(outputDir, rotatedStem + ".jsonl"));
                         await fs.promises.rename(streamFile, rotated);
                         streamBytes = 0;
-                        await pruneOldFiles();
+                        await pruneOldFiles(rotatedStem);
                     }
                     await fs.promises.appendFile(streamFile, line, "utf8");
                     streamBytes += bytes;
@@ -1055,7 +1150,7 @@ module.exports = function (RED) {
                     }
                 }
 
-                await pruneOldFiles();
+                await pruneOldFiles(baseFilename);
 
                 const result = {
                     success: true,
@@ -1300,10 +1395,11 @@ module.exports = function (RED) {
                             severity: severity
                         }) + "\n"
                     );
-                    node.dataBuffer.push(sample); // Also keep in buffer for stats
-
-                    // Trim buffer to avoid memory issues
-                    if (node.dataBuffer.length > node.bufferSize) {
+                    // Also keep the last bufferSize samples in memory (stats /
+                    // an explicit "export"). Streaming writes nothing else:
+                    // no auto-save and no flush on close (see below).
+                    node.dataBuffer.push(sample);
+                    while (node.dataBuffer.length > node.bufferSize) {
                         node.dataBuffer.shift();
                     }
                 } else if (node.mode === "timeseries") {
@@ -1339,8 +1435,15 @@ module.exports = function (RED) {
 
                 // Auto-save when buffer is full. After a failed export, wait out
                 // a backoff instead of re-running the whole export (and logging
-                // an error) on every single incoming message.
-                if (node.autoSave && node.dataBuffer.length >= node.bufferSize && Date.now() >= autoSaveNotBefore) {
+                // an error) on every single incoming message. Streaming mode
+                // has already written the sample to its stream file; a batch
+                // export of the stats buffer would duplicate it.
+                if (
+                    node.autoSave &&
+                    node.mode !== "streaming" &&
+                    node.dataBuffer.length >= node.bufferSize &&
+                    Date.now() >= autoSaveNotBefore
+                ) {
                     const exportResult = await performExport({ clearAfterExport: true });
                     if (exportResult.success) {
                         autoSaveFailures = 0;
@@ -1373,8 +1476,9 @@ module.exports = function (RED) {
             await streamChain;
             await exportChain;
 
-            // Save remaining data if configured
-            if (node.flushOnDeploy && node.dataBuffer.length > 0) {
+            // Save remaining data if configured (not in streaming mode: every
+            // sample is already in the stream file).
+            if (node.flushOnDeploy && node.mode !== "streaming" && node.dataBuffer.length > 0) {
                 try {
                     const result = await performExport({ clearAfterExport: false });
                     if (result.success) {
@@ -1405,6 +1509,89 @@ module.exports = function (RED) {
     // HTTP Admin Endpoints
     // ========================================
 
+    // Dataset files the admin routes list / serve, and how deep they look:
+    // a node's outputPath puts its exports into sub-directories of the data
+    // dir ("line1", "plant/line1"), so the top level alone is not enough.
+    const DATASET_FILE_RE = /\.(csv|json|jsonl)(\.gz)?$/;
+    const MAX_DATASET_DEPTH = 4; // sub-directory levels below training-data/
+    const MAX_DATASET_ENTRIES = 5000;
+
+    // Walk the data dir (real directories only — symlinked directories are
+    // not followed) and return the dataset files, each checked with the path
+    // validator so nothing resolving outside the data dir is listed.
+    function listDatasetFiles(RED) {
+        const dataDir = getDataDir(RED);
+        const opts = { allowedBases: getAllowedBases(RED), base: dataDir };
+        const found = [];
+        function walk(dir, rel, depth) {
+            let entries;
+            try {
+                entries = fs.readdirSync(dir, { withFileTypes: true });
+            } catch (err) {
+                return;
+            }
+            entries.sort(function (a, b) {
+                return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+            });
+            for (const entry of entries) {
+                if (found.length >= MAX_DATASET_ENTRIES) return;
+                const relName = rel ? rel + "/" + entry.name : entry.name;
+                const checked = validatePath(path.join(dir, entry.name), opts);
+                if (!checked.ok) continue;
+                if (entry.isDirectory()) {
+                    if (depth < MAX_DATASET_DEPTH) walk(checked.resolved, relName, depth + 1);
+                    continue;
+                }
+                if (!DATASET_FILE_RE.test(entry.name)) continue;
+                let stats;
+                try {
+                    stats = fs.statSync(checked.resolved);
+                } catch (err) {
+                    continue;
+                }
+                if (!stats.isFile()) continue;
+                found.push({
+                    name: relName,
+                    path: path.join(dataDir, relName),
+                    size: stats.size,
+                    modified: stats.mtime,
+                    compressed: entry.name.endsWith(".gz")
+                });
+            }
+        }
+        walk(dataDir, "", 0);
+        return found;
+    }
+
+    // Resolve a download request — a file name or a "/"-separated path
+    // relative to the data dir, as /datasets lists it (URL-encoded, so it
+    // arrives as one route parameter). Every segment must be a plain name
+    // (its own basename: no "..", ".", empty or absolute parts), the depth is
+    // bounded like the listing, and the path validator checks the result
+    // (symlinks resolved) stays inside the data dir. Returns null if refused.
+    function resolveDownloadPath(RED, requested) {
+        if (typeof requested !== "string" || requested.length === 0) return null;
+        const segments = requested.replace(/\\/g, "/").split("/");
+        if (segments.length > MAX_DATASET_DEPTH + 1) return null;
+        for (const segment of segments) {
+            if (!segment || segment === "." || segment === ".." || segment !== path.basename(segment)) return null;
+        }
+        const dataDir = getDataDir(RED);
+        const checked = validatePath(path.join(dataDir, ...segments), {
+            allowedBases: getAllowedBases(RED),
+            base: dataDir
+        });
+        return checked.ok ? checked.resolved : null;
+    }
+
+    function isRegularFile(p) {
+        try {
+            return fs.statSync(p).isFile();
+        } catch (err) {
+            return false;
+        }
+    }
+
     // Get available datasets
     RED.httpAdmin.get(
         "/training-data-collector/datasets",
@@ -1415,39 +1602,7 @@ module.exports = function (RED) {
                 if (!fs.existsSync(dataDir)) {
                     return res.json({ datasets: [], path: dataDir });
                 }
-
-                const files = fs.readdirSync(dataDir);
-                const datasets = files
-                    .filter(function (f) {
-                        return (
-                            f.endsWith(".csv") ||
-                            f.endsWith(".json") ||
-                            f.endsWith(".jsonl") ||
-                            f.endsWith(".csv.gz") ||
-                            f.endsWith(".json.gz") ||
-                            f.endsWith(".jsonl.gz")
-                        );
-                    })
-                    .map(function (f) {
-                        // Skip anything that does not resolve inside dataDir
-                        // (e.g. a symlink pointing elsewhere).
-                        const checked = validatePath(path.join(dataDir, f), {
-                            allowedBases: getAllowedBases(RED),
-                            base: dataDir
-                        });
-                        if (!checked.ok) return null;
-                        const stats = fs.statSync(checked.resolved);
-                        return {
-                            name: f,
-                            path: path.join(dataDir, f),
-                            size: stats.size,
-                            modified: stats.mtime,
-                            compressed: f.endsWith(".gz")
-                        };
-                    })
-                    .filter(Boolean);
-
-                res.json({ datasets: datasets, path: dataDir });
+                res.json({ datasets: listDatasetFiles(RED), path: dataDir });
             } catch (err) {
                 res.status(500).json({ error: err.message });
             }
@@ -1466,30 +1621,43 @@ module.exports = function (RED) {
         }
     );
 
-    // Download dataset
+    // Download dataset (:filename may be a URL-encoded relative path such as
+    // "line1%2Fmotor_….csv" for exports written to an outputPath).
     RED.httpAdmin.get(
         "/training-data-collector/download/:filename",
         needsPermission(RED, "training-data-collector.read"),
         function (req, res) {
             try {
-                const dataDir = getDataDir(RED);
-                // SECURITY: strip directory components to prevent path traversal
-                // (e.g. ../../etc/passwd) via the :filename route parameter.
-                const filename = path.basename(req.params.filename || "");
-                const filePath = path.join(dataDir, filename);
-
-                // Defence in depth: the resolved path (symlinks included) must
-                // stay within dataDir.
-                const checked = validatePath(filePath, { allowedBases: getAllowedBases(RED), base: dataDir });
-                if (!filename || !checked.ok) {
+                // SECURITY: traversal (../../etc/passwd), absolute paths and
+                // symlinks out of the data dir are refused here.
+                const resolved = resolveDownloadPath(RED, req.params.filename || "");
+                if (!resolved) {
                     return res.status(400).json({ error: "Invalid filename" });
                 }
 
-                if (!fs.existsSync(checked.resolved)) {
+                let target = isRegularFile(resolved) ? resolved : null;
+                if (!target && !/[\\/]/.test(req.params.filename)) {
+                    // A bare file name not at the top level: accept it when
+                    // exactly one listed dataset in a sub-directory has it.
+                    const name = req.params.filename;
+                    const matches = listDatasetFiles(RED).filter(function (d) {
+                        return d.name.endsWith("/" + name);
+                    });
+                    if (matches.length > 1) {
+                        return res.status(409).json({
+                            error: "Ambiguous filename, request one of: " + matches.map((d) => d.name).join(", ")
+                        });
+                    }
+                    if (matches.length === 1) {
+                        const again = resolveDownloadPath(RED, matches[0].name);
+                        target = again && isRegularFile(again) ? again : null;
+                    }
+                }
+                if (!target) {
                     return res.status(404).json({ error: "File not found" });
                 }
 
-                res.download(checked.resolved, filename);
+                res.download(target, path.basename(target));
             } catch (err) {
                 res.status(500).json({ error: err.message });
             }

@@ -7,13 +7,18 @@
  *
  * You define the fields as a JSON spec; each numeric field is simulated as
  *   value = mean + trend * sampleCount + gaussianNoise(std)   (clamped to min/max)
- * String/constant fields pass through unchanged. Optional anomaly injection
- * spikes a random numeric field now and then. Deterministic via an optional seed.
+ * Every other value — strings, numbers, booleans, null, arrays, objects without
+ * a mean/noise/trend/min/max key — is a constant and passes through unchanged.
+ * Optional anomaly injection spikes a random numeric field now and then; the
+ * spike is added after the min/max clamp, so it can leave that range (min/max
+ * bound the normal signal, the spike is the anomaly). Deterministic via an
+ * optional seed.
  *
  * Field spec (JSON object: name -> spec):
  *   "temperature": { "mean": 60, "noise": 2, "trend": 0.05, "min": 0, "max": 120 }
  *   "asset": "pump-01"          // constant string
  *   "rpm": 1500                 // constant number
+ *   "tags": ["line-1", "pump"]  // constant array
  *
  * Output: msg.payload = { field: value, ... }, msg.sampleCount, msg.anomalyInjected?
  * Control: msg.payload/msg.command "start"|"stop"|"reset" · msg.config {...}
@@ -33,6 +38,31 @@ module.exports = function (RED) {
     };
 
     const FORBIDDEN_KEYS = ["__proto__", "constructor", "prototype"];
+    const NUMERIC_SPEC_KEYS = ["mean", "noise", "trend", "min", "max"];
+
+    // A simulated numeric field: a plain object carrying at least one of the
+    // spec keys. Arrays and other objects are constants.
+    function isNumericSpec(spec) {
+        return (
+            spec !== null &&
+            typeof spec === "object" &&
+            !Array.isArray(spec) &&
+            NUMERIC_SPEC_KEYS.some((k) => Object.prototype.hasOwnProperty.call(spec, k))
+        );
+    }
+
+    // Constants are copied per record, so a downstream node that mutates the
+    // emitted array/object cannot change the spec (or earlier records). A
+    // value JSON cannot copy (msg.config.fields may carry anything) is passed
+    // as is rather than failing the record.
+    function constantValue(spec) {
+        if (spec === null || typeof spec !== "object") return spec;
+        try {
+            return JSON.parse(JSON.stringify(spec));
+        } catch (e) {
+            return spec;
+        }
+    }
 
     // Validate a fields spec: must be a plain (non-array) object. Drops
     // prototype-pollution keys. Returns null if the input is not usable.
@@ -90,11 +120,7 @@ module.exports = function (RED) {
             const numericFields = [];
             for (const key of Object.keys(node.fields)) {
                 const spec = node.fields[key];
-                if (typeof spec === "number") {
-                    out[key] = spec;
-                } else if (typeof spec === "string") {
-                    out[key] = spec;
-                } else if (spec && typeof spec === "object") {
+                if (isNumericSpec(spec)) {
                     const mean = clampFloat(spec.mean, -1e12, 1e12, 0);
                     const noise = clampFloat(spec.noise, 0, 1e12, 0);
                     const trend = clampFloat(spec.trend, -1e12, 1e12, 0);
@@ -108,10 +134,12 @@ module.exports = function (RED) {
                     out[key] = +val.toFixed(4);
                     numericFields.push({ key: key, noise: noise || 1 });
                 } else {
-                    out[key] = spec;
+                    out[key] = constantValue(spec);
                 }
             }
-            // optional anomaly injection: spike one numeric field
+            // optional anomaly injection: spike one numeric field. Added after
+            // the min/max clamp on purpose — the spike is the anomaly and must
+            // stay visible even for a field sitting at its bound.
             let injected = null;
             if (node.anomalyChance > 0 && numericFields.length && rng() < node.anomalyChance) {
                 const f = numericFields[Math.floor(rng() * numericFields.length)];

@@ -138,7 +138,10 @@ predictions with learned weights). Much C-MAPSS literature remains deterministic
 > right design, not a point estimate alone. Qualified in October 2026: the band is a
 > delta-method confidence interval for the mean crossing time (z-based, omitting the
 > level–slope covariance, no process noise), not a calibrated prediction interval; the
-> Monte-Carlo check in `tools/sim` shows it under-covers (≈ 75–80 % at a nominal 90 %).
+> Monte-Carlo check in `tools/sim` showed it to under-cover at v0.4.x. Since December 2026
+> the interval includes the covariance and covers 91 % at a nominal 90 % in that check
+> (linear trend, white noise); on real bearings it remains uncalibrated — second follow-up
+> review ([RESEARCH-pdm-cm-followup-2.md](RESEARCH-pdm-cm-followup-2.md)), section 4.
 > The literature's prescription is intervals with *verified coverage* (PICP against the
 > nominal level) and, for extrapolated crossings, Fieller-type intervals that become
 > unbounded when the slope is not significant — follow-up review, section 4.

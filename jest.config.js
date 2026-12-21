@@ -33,9 +33,15 @@ module.exports = {
     modulePathIgnorePatterns: ["/\\.venv/", "/notebooks_venv/", "/training/notebooks/.*/.pixi/"],
     // Two test pools:
     //   - "integration": real Node-RED instances. They listen on sockets and
-    //     hold their own per-suite resources. Run them serially to avoid port
-    //     contention and CPU oversubscription.
+    //     hold their own per-suite resources.
     //   - "unit": everything else, parallelised normally.
+    //
+    // Jest has no per-project worker limit (`maxWorkers` inside a project entry
+    // is ignored with a validation warning), so the serial integration run is
+    // done by the npm scripts: `npm test` runs the unit project, then the
+    // integration project with --runInBand. A bare `npx jest` runs both pools
+    // in one parallel run; the harness copes with that (random port plus an
+    // EADDRINUSE retry in red-runtime.js), it is just slower on a small runner.
     projects: [
         {
             displayName: "unit",
@@ -46,10 +52,7 @@ module.exports = {
         {
             displayName: "integration",
             testEnvironment: "node",
-            testMatch: ["<rootDir>/test/integration/**/*_spec.js"],
-            // Real Node-RED servers — run them one at a time to keep
-            // EADDRINUSE retries and CPU pressure under control.
-            maxWorkers: 1
+            testMatch: ["<rootDir>/test/integration/**/*_spec.js"]
         }
     ]
 };

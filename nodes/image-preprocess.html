@@ -109,4 +109,13 @@
         <li><code>msg.image</code> — resized image (PNG Buffer) for vision-annotator overlays.</li>
         <li><code>msg.preprocess</code> — metadata (source size, target size, normalize…).</li>
     </ul>
+    <h3>Normalization and channel order</h3>
+    <p>The ImageNet and custom mean/std values are given per colour (R, G, B)
+    and always apply to that colour: with channel order <b>BGR</b> the first
+    tensor channel holds blue and is normalized with the blue mean/std.
+    Grayscale uses the R values.</p>
+    <h3>Limits</h3>
+    <p>Images above 50 megapixels are refused before decoding. Interlaced PNGs
+    whose image data inflates to more than their declared size holds are
+    refused as well.</p>
 </script>

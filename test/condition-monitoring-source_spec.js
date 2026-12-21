@@ -283,3 +283,28 @@ describe("condition-monitoring-source hardening", function () {
         });
     });
 });
+
+describe("condition-monitoring-source asset type (review fix)", function () {
+    const fs = require("fs");
+    const path = require("path");
+    const { buildStubbedNode, feed } = require("./stub-runtime");
+
+    it("only labels the asset and the default topic; the editor says so", function () {
+        const run = (assetType) => {
+            const stub = buildStubbedNode(cmSourceNode, { assetType, seed: "5", noise: 0.5 });
+            return feed(stub, { payload: "tick" }).out1;
+        };
+        const pump = run("pump");
+        const gearbox = run("gearbox");
+        expect([pump.payload.asset, pump.topic]).toEqual(["pump", "pump"]);
+        expect([gearbox.payload.asset, gearbox.topic]).toEqual(["gearbox", "gearbox"]);
+        // Same seed, same physics: sensors and faults are identical.
+        expect(gearbox.payload.sensors).toEqual(pump.payload.sensors);
+        expect(gearbox.payload.faults).toEqual(pump.payload.faults);
+
+        const html = fs.readFileSync(path.join(__dirname, "../nodes/condition-monitoring-source.html"), "utf8");
+        expect(html).toMatch(/Asset label<\/label>/);
+        expect(html).toMatch(/It does not change the simulation/);
+        expect(html).toMatch(/One generic rotating-machine model for every <i>Asset label<\/i>/);
+    });
+});

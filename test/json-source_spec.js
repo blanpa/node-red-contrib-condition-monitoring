@@ -169,3 +169,68 @@ describe("json-source hardening", function () {
         });
     });
 });
+
+describe("json-source review fixes", function () {
+    const { buildStubbedNode, feed } = require("./stub-runtime");
+
+    it("passes an array constant (and other non-spec values) through unchanged", function () {
+        const stub = buildStubbedNode(jsNode, {
+            seed: "42",
+            anomalyChance: 0,
+            fields: JSON.stringify({
+                a: { mean: 5, noise: 0 },
+                tags: ["x", "y"],
+                flag: true,
+                none: null,
+                meta: { unit: "C", site: "B2" },
+                rpm: 1500,
+                asset: "pump-01"
+            })
+        });
+        const out = feed(stub, { payload: "tick" }).out1;
+        expect(out.payload).toEqual({
+            a: 5,
+            tags: ["x", "y"],
+            flag: true,
+            none: null,
+            meta: { unit: "C", site: "B2" },
+            rpm: 1500,
+            asset: "pump-01"
+        });
+        // Each record gets its own copy: mutating one does not leak into the next.
+        out.payload.tags.push("z");
+        expect(feed(stub, { payload: "tick" }).out1.payload.tags).toEqual(["x", "y"]);
+    });
+
+    it("an object with any spec key is still simulated (min/max only = mean 0 clamped)", function () {
+        const stub = buildStubbedNode(jsNode, {
+            seed: "1",
+            anomalyChance: 0,
+            fields: JSON.stringify({ lo: { min: 3 }, n: { noise: 0, trend: 1 } })
+        });
+        feed(stub, { payload: "tick" });
+        const out = feed(stub, { payload: "tick" }).out1;
+        expect(out.payload).toEqual({ lo: 3, n: 2 });
+    });
+
+    it("spikes are added after the min/max clamp and may leave that range (documented)", function () {
+        // noise 0.2, spike 6 sigma => +-1.2 on top of a value clamped to [0, 1].
+        const stub = buildStubbedNode(jsNode, {
+            seed: "1",
+            anomalyChance: 1,
+            anomalyMag: 6,
+            fields: JSON.stringify({ p: { mean: 0.5, noise: 0.2, min: 0, max: 1 } })
+        });
+        const values = [];
+        for (let i = 0; i < 6; i++) values.push(feed(stub, { payload: "tick" }).out1.payload.p);
+        // Every record carries a spike of exactly 1.2 relative to a clamped base.
+        expect(values.some((v) => v < 0 || v > 1)).toBe(true);
+        for (const v of values) {
+            const base = v > 0.5 ? v - 1.2 : v + 1.2;
+            expect(base).toBeGreaterThanOrEqual(-1e-9);
+            expect(base).toBeLessThanOrEqual(1 + 1e-9);
+        }
+        const html = require("fs").readFileSync(require("path").join(__dirname, "../nodes/json-source.html"), "utf8");
+        expect(html).toMatch(/added after that clamp, so it can\s+land outside min\/max/);
+    });
+});
