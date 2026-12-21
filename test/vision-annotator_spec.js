@@ -532,19 +532,16 @@ describe("vision-annotator review fixes", function () {
     });
 
     it("refuses an interlaced PNG whose data inflates far past its 8x8 header", function (done) {
+        // Built first: the 32 MB it is deflated from must not count as the node's
+        const bomb = interlacedBomb(32 * 1024 * 1024);
         const before = process.memoryUsage().arrayBuffers;
-        collect(
-            { mode: "classification" },
-            [{ prediction: [2, 1], image: interlacedBomb(32 * 1024 * 1024) }],
-            done,
-            (out) => {
-                expect(out.sent).toHaveLength(0);
-                expect(out.errors).toEqual([
-                    expect.stringMatching(/inflates to more than the 271 bytes a 8x8 image holds/)
-                ]);
-                expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(16 * 1024 * 1024);
-            }
-        );
+        collect({ mode: "classification" }, [{ prediction: [2, 1], image: bomb }], done, (out) => {
+            expect(out.sent).toHaveLength(0);
+            expect(out.errors).toEqual([
+                expect.stringMatching(/inflates to more than the 271 bytes a 8x8 image holds/)
+            ]);
+            expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(16 * 1024 * 1024);
+        });
     });
 
     it("warns (once) when the background image cannot be decoded instead of a silent blank canvas", function (done) {
