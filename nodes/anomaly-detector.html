@@ -288,7 +288,7 @@
                     <div class="cm-config-item">
                         <label>Warning Margin (default: 10%)</label>
                         <input type="number" id="node-input-warningMargin" step="1" min="0" max="100" value="10">
-                        <div class="cm-help-text">Percentage margin for warning zone</div>
+                        <div class="cm-help-text">Warning zone inside the limits: % of the range (max − min) when both limits are set, otherwise % of the one limit's magnitude</div>
                     </div>
                 </div>
             </div>
@@ -429,7 +429,7 @@
                         <i class="fa fa-save"></i> Persist State
                     </label>
                     <input type="checkbox" id="node-input-persistState" style="width: auto; margin-top: 8px;">
-                    <div class="cm-help-text">Save buffer/statistics across Node-RED restarts</div>
+                    <div class="cm-help-text">Save buffers/statistics across Node-RED restarts — single values and every sensor of an object payload, per group and regime. Restored windows are cut to the current Window Size.</div>
                 </div>
 
                 <div class="cm-config-item">
@@ -445,7 +445,7 @@
                         <i class="fa fa-database"></i> Max Groups
                     </label>
                     <input type="number" id="node-input-maxGroups" min="1" step="1" placeholder="50">
-                    <div class="cm-help-text">Devices kept in memory; the least recently used one is evicted beyond this (default 50)</div>
+                    <div class="cm-help-text">Devices kept in memory; the least recently used one is evicted beyond this (default 50). With a regime property each device keeps up to Max Regimes states.</div>
                 </div>
 
                 <div class="cm-config-item">
@@ -668,17 +668,25 @@
         <br><b>Note:</b> Requires minimum 4 data points.</dd>
         
         <dt><b>Fixed Threshold</b> <span style="color:#e65100">[Fixed]</span></dt>
-        <dd>Simple min/max boundary checking with optional warning margins.
+        <dd>Simple min/max boundary checking with optional warning margins. Scored from the very first sample
+        (no warm-up). The <b>Warning Margin</b> is a band just inside the limits: with both limits set it is a
+        percentage of the range — 220..240 at 10 % warns below 222 and above 238 — and with only one limit it
+        is a percentage of that limit's magnitude (max 50 at 10 % warns above 45). An entry that is not a
+        number is ignored with a warning (no limit).
         <br><b>Best for:</b> Known operational limits (e.g., temperature 0-100°C).</dd>
         
         <dt><b>Percentile</b> <span style="color:#1976d2">[Statistical]</span></dt>
-        <dd>Detects values outside specified percentile bounds (default: 5th-95th).
+        <dd>Detects values outside specified percentile bounds (default: 5th-95th). Scoring starts once the
+        window holds a baseline of min(Window Size, 10) samples; each sample is judged against the window
+        before it.
         <br><b>Best for:</b> Dynamic bounds based on data distribution.</dd>
         
         <dt><b>EMA (Exponential Moving Average)</b> <span style="color:#7b1fa2">[Adaptive]</span></dt>
         <dd>Compares values to an exponentially weighted average. Recent values have more weight.
         <br><b>Best for:</b> Trend detection, adaptive baseline.
-        <br><b>Alpha:</b> 0.3 default (higher = more responsive).</dd>
+        <br><b>Alpha:</b> 0.3 default (higher = more responsive).
+        <br><b>Percentage mode:</b> deviation as a % of the EMA. When the EMA is exactly 0 there is no scale,
+        and any non-zero deviation counts as critical.</dd>
         
         <dt><b>CUSUM (Cumulative Sum)</b> <span style="color:#7b1fa2">[Adaptive]</span></dt>
         <dd>Accumulates deviations from target to detect persistent shifts or drift.
@@ -687,7 +695,9 @@
         
         <dt><b>Moving Average</b> <span style="color:#7b1fa2">[Adaptive]</span></dt>
         <dd>Compares values to a simple moving average within the window.
-        <br><b>Best for:</b> Smoothed baseline comparison, noise reduction.</dd>
+        <br><b>Best for:</b> Smoothed baseline comparison, noise reduction.
+        <br><b>Percentage mode:</b> as for EMA, a moving average of exactly 0 makes any non-zero deviation
+        critical.</dd>
     </dl>
     
     <h3>Inputs</h3>
@@ -744,7 +754,11 @@ msg.payload = {
         <li>Maintains <b>separate buffers</b> for each sensor</li>
         <li>Applies <b>separate hysteresis</b> state per sensor</li>
         <li>Outputs a combined result with per-sensor details</li>
+        <li>Reads only numbers and numeric strings: a timestamp, text such as <code>"65 °C"</code> or
+        <code>"123abc"</code>, an array or a nested object is skipped and listed in
+        <code>skippedSensors</code> (with a one-time warning for fields older releases read as numbers)</li>
     </ul>
+    <p>A Buffer or typed array payload is rejected with a warning — convert it to a number first.</p>
     <p><b>Multi-sensor output:</b> (the same envelope as the single-value output — the output topic,
     <code>timestamp</code>, <code>hysteresis</code> and every other property of the incoming message are
     carried along)</p>
@@ -803,8 +817,11 @@ msg.payload = {
     <h3>Warm-up Period</h3>
     <p>Most methods require a minimum number of data points before detection starts:</p>
     <ul>
-        <li>Z-Score, Percentile, EMA, MA, CUSUM: 2 samples minimum</li>
+        <li>Threshold: none — scored from the first sample (also the first reading of every group, and the
+        first after a reset or regime change)</li>
+        <li>Z-Score, EMA, MA, CUSUM: 2 samples minimum</li>
         <li>IQR: 4 samples minimum</li>
+        <li>Percentile: min(Window Size, 10) samples</li>
     </ul>
     <p>During warm-up, the node status shows "warmup X/Y" and passes messages through Output 1.</p>
     
@@ -816,6 +833,9 @@ msg.payload = {
     </ul>
     <p>Example: With Consecutive=2 and Exit=50%, anomaly triggers after 2 consecutive detections, 
     but needs 3 normal samples (2 × 1.5 = 3) to clear.</p>
+    <p><code>msg.severity</code> follows the routing: a sample held in the anomaly state by the exit deadband
+    reports <code>"warning"</code> (Output 2), a raw anomaly still suppressed by Consecutive Samples reports
+    <code>"normal"</code> (Output 1). The raw verdict stays in <code>msg.rawAnomaly</code>.</p>
     
     <h3>Hysteresis Output Properties</h3>
     <dl>
@@ -863,6 +883,11 @@ msg.feedback = {
         <li>Too many false alarms → threshold loosens (less sensitive)</li>
         <li>Too many missed anomalies → threshold tightens (more sensitive)</li>
         <li>Adjustment limited to ±50% of original threshold</li>
+        <li>The factor scales the selected method's own thresholds: the Z-score limits, the IQR multipliers,
+        the EMA / Moving Average deviation limits and the CUSUM limits. The fixed limits of Threshold and the
+        Percentile bounds are not adjusted.</li>
+        <li><code>msg.feedback</code> is only consumed while adaptive mode is on; otherwise the message is
+        scored like any other.</li>
     </ul>
 
     <h4>Output Properties (when adaptive enabled)</h4>
@@ -871,8 +896,10 @@ msg.feedback = {
         <dt>msg.adaptive.truePositives/falsePositives</dt><dd>Confusion matrix counts</dd>
         <dt>msg.adaptive.falsePositiveRate</dt><dd>Current FP rate</dd>
         <dt>msg.adaptive.precision/recall</dt><dd>Model performance metrics</dd>
-        <dt>msg.adaptive.thresholdAdjustment</dt><dd>Current adjustment (-0.5 to +0.5)</dd>
-        <dt>msg.adaptive.adjustedThreshold</dt><dd>Actual threshold being used</dd>
+        <dt>msg.adaptive.adjustable</dt><dd><code>false</code> for Threshold and Percentile (nothing to adjust)</dd>
+        <dt>msg.adaptive.thresholdAdjustment</dt><dd>Current adjustment (-0.5 to +0.5); only for adjustable methods</dd>
+        <dt>msg.adaptive.adjustedThreshold</dt><dd>The critical threshold the method actually used (σ for Z-score,
+        the multiplier for IQR, …); only for adjustable methods</dd>
     </dl>
 
     <h3>Batch Processing Mode</h3>
@@ -889,6 +916,10 @@ msg.payload = [
   { value: 3.4, timestamp: 1704067260000 },
   ...
 ];</pre>
+
+    <p>With the <b>Batch Mode</b> checkbox on, both forms are recognised without <code>msg.batch</code>
+    (an array of at least two numbers, or of <code>{value, …}</code> objects without a <code>name</code>).
+    The output carries the incoming message's properties along and uses the Output Topic when one is set.</p>
 
     <h4>Batch Output</h4>
     <pre>{
