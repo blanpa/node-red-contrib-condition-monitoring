@@ -1096,7 +1096,8 @@
                 </div>
                 <div class="ml-config-item">
                     <label><i class="fa fa-clock"></i> Interval (default: 3600 sec)</label>
-                    <input type="number" id="node-input-updateCheckInterval" value="3600" min="60">
+                    <input type="number" id="node-input-updateCheckInterval" value="3600" min="1" max="31536000">
+                    <div class="ml-help-text">Seconds between checks: 1 s up to one year (31536000 s)</div>
                 </div>
                 <div class="ml-config-item">
                     <label><i class="fa fa-layer-group"></i> Stage</label>
@@ -1335,6 +1336,9 @@
         <li><b>Input Shape:</b> Tensor dimensions (e.g., "1,10" for batch=1, features=10; "-1,10" for an open batch).
             For ONNX models the input must fit the shape exactly — a mismatch fails the message instead of running
             the model on a silently reshaped tensor.</li>
+        <li><b>Auto-Update:</b> for Hugging Face, MLflow and custom-registry sources, re-downloads the model every
+            <i>Interval</i> seconds (1 s up to one year; longer values are capped at one year) and swaps it in once it
+            has loaded. The model in use keeps serving while a check runs, and stays when the registry is unreachable.</li>
         <li><b>Tokens / API keys:</b> stored as Node-RED credentials (encrypted), never in the flow file. A token
             that an older flow still carries inline keeps working but logs a warning; re-enter it to move it over.</li>
         <li><b>Input Property:</b> Where to read input data (default: payload)</li>

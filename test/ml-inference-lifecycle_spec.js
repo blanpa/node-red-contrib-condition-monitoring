@@ -271,6 +271,24 @@ describe("ml-inference lifecycle", () => {
     });
 
     describe("auto-update", () => {
+        it("does not fire a check interval beyond 24.8 days every millisecond", async () => {
+            // 30 days = 2.592e9 ms > 2^31-1: setInterval used to fall back to
+            // 1 ms and re-download the model hundreds of times per second.
+            const warnings = [];
+            const onWarning = (w) => warnings.push(w.name);
+            process.on("warning", onWarning);
+            try {
+                const node = customNode({ modelType: "onnx", autoUpdate: true, updateCheckInterval: 2592000 });
+                expect(node.updateCheckInterval).toBe(2592000);
+                await waitFor(() => node.modelLoaded || node.errors.length > 0);
+                await sleep(1000);
+                expect(registryHits).toBe(1);
+                expect(warnings).not.toContain("TimeoutOverflowWarning");
+            } finally {
+                process.removeListener("warning", onWarning);
+            }
+        });
+
         itIf(hasONNX)("keeps serving the loaded model when an update check fails", async () => {
             const node = customNode({ modelType: "onnx", autoUpdate: true, updateCheckInterval: 1 });
             await waitFor(() => node.modelLoaded);
@@ -443,6 +461,43 @@ describe("ml-inference lifecycle", () => {
             60000
         );
 
+        itIf(process.platform !== "win32")(
+            "backs off a sidecar that dies during startup instead of spawning one per message",
+            async () => {
+                // An interpreter that exists but dies before it signals ready
+                // (an import that fails, an OOM kill), after the spawn settle window.
+                const bin = path.join(userDir, "fakebin");
+                const spawnLog = path.join(userDir, "spawns.log");
+                fs.mkdirSync(bin);
+                fs.writeFileSync(spawnLog, "");
+                const script = "#!/bin/sh\necho spawn >> '" + spawnLog + "'\nsleep 0.3\nexit 7\n";
+                for (const name of ["python3", "python"]) {
+                    fs.writeFileSync(path.join(bin, name), script, { mode: 0o755 });
+                }
+                const spawns = () => fs.readFileSync(spawnLog, "utf8").split("\n").filter(Boolean).length;
+                const originalPath = process.env.PATH;
+                process.env.PATH = [bin, "/usr/bin", "/bin"].join(path.delimiter);
+                try {
+                    const node = createNode(bridgeConfig("n1"));
+                    await waitFor(() => node.errors.length > 0, 10000);
+                    expect(node.errors[0]).toMatch(/exited during startup \(code 7\)/);
+                    expect(spawns()).toBe(1);
+
+                    // Inside the back-off every further load is refused from the
+                    // cached error; it used to start one interpreter per message.
+                    for (let i = 0; i < 3; i++) {
+                        await infer(node, { loadModel: bridgeConfig("n1").modelPath });
+                    }
+                    expect(node.errors.length).toBeGreaterThanOrEqual(4);
+                    expect(node.errors.slice(1).every((e) => /exited during startup/.test(e))).toBe(true);
+                    expect(spawns()).toBe(1);
+                } finally {
+                    process.env.PATH = originalPath;
+                }
+            },
+            20000
+        );
+
         itIf(hasPython3)(
             "starts a new sidecar after the old one was killed",
             async () => {
@@ -469,11 +524,13 @@ describe("ml-inference lifecycle", () => {
         let maxServer;
         let maxCalls;
         let maxHealthy;
+        let maxLoaded;
         const originalUrl = process.env.MAX_ENGINE_URL;
 
         beforeEach(async () => {
             maxCalls = [];
             maxHealthy = true;
+            maxLoaded = new Set();
             maxServer = http.createServer((req, res) => {
                 let raw = "";
                 req.on("data", (c) => (raw += c));
@@ -485,8 +542,17 @@ describe("ml-inference lifecycle", () => {
                         return;
                     }
                     const body = raw ? JSON.parse(raw) : {};
+                    if (req.url === "/load") maxLoaded.add(body.model_id);
+                    if (req.url === "/unload") maxLoaded.delete(body.model_id);
+                    if (req.url === "/predict" && !maxLoaded.has(body.model_id)) {
+                        // What nodes/python/max_bridge.py answers for an unknown model id.
+                        res.writeHead(404, { "Content-Type": "application/json" });
+                        res.end(JSON.stringify({ success: false, error: "Model " + body.model_id + " not loaded" }));
+                        return;
+                    }
                     res.writeHead(200, { "Content-Type": "application/json" });
                     if (req.url === "/health") res.end(JSON.stringify({ status: "healthy" }));
+                    else if (req.url === "/predict") res.end(JSON.stringify({ success: true, prediction: [0.25] }));
                     else res.end(JSON.stringify({ success: true, model_id: body.model_id, backend: "onnx" }));
                 });
             });
@@ -513,6 +579,30 @@ describe("ml-inference lifecycle", () => {
             await closeNode(nodes.pop());
             // MAX models were never unloaded: they stayed resident in the server.
             expect(maxCalls).toContain("POST /unload");
+        });
+
+        it("reloads the model once when a restarted MAX server no longer has it", async () => {
+            const node = createNode(maxConfig("n1"));
+            await waitFor(() => node.modelLoaded || node.errors.length > 0);
+            expect(node.errors).toEqual([]);
+            expect((await infer(node, { payload: [1, 2, 3, 4, 5] })).error).toBeNull();
+
+            // The server restarts and forgets every model.
+            maxLoaded.clear();
+            maxCalls.length = 0;
+            const results = [];
+            for (let i = 0; i < 3; i++) results.push(await infer(node, { payload: [1, 2, 3, 4, 5] }));
+
+            // Every prediction used to fail with "Model … not loaded" until a redeploy.
+            expect(results.map((r) => r.error)).toEqual([null, null, null]);
+            expect(results[0].sent.prediction).toEqual([0.25]);
+            expect(maxCalls).toEqual([
+                "POST /predict",
+                "POST /load",
+                "POST /predict",
+                "POST /predict",
+                "POST /predict"
+            ]);
         });
 
         it("retries a bridge that was unavailable once the flows are redeployed", async () => {
