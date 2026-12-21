@@ -138,3 +138,146 @@ describe("utils/image-guard", () => {
         expect(guard.isJpeg(jpegClaiming(1, 1))).toBe(true);
     });
 });
+
+// --- Adam7-interlaced PNG writer (pngjs only writes non-interlaced files).
+// pixel(x, y) returns the channel samples of one pixel.
+const ADAM7 = [
+    [0, 0, 8, 8],
+    [4, 0, 8, 8],
+    [0, 4, 4, 8],
+    [2, 0, 4, 4],
+    [0, 2, 2, 4],
+    [1, 0, 2, 2],
+    [0, 1, 1, 2]
+];
+function interlacedRaw(width, height, bitDepth, pixel) {
+    const rows = [];
+    for (const [x0, y0, dx, dy] of ADAM7) {
+        for (let y = y0; y < height; y += dy) {
+            const bits = [];
+            for (let x = x0; x < width; x += dx) {
+                for (const s of pixel(x, y)) for (let b = bitDepth - 1; b >= 0; b--) bits.push((s >> b) & 1);
+            }
+            if (bits.length === 0) continue;
+            const row = Buffer.alloc(1 + Math.ceil(bits.length / 8)); // filter byte 0 = none
+            bits.forEach((bit, i) => {
+                if (bit) row[1 + (i >> 3)] |= 0x80 >> (i & 7);
+            });
+            rows.push(row);
+        }
+    }
+    return Buffer.concat(rows);
+}
+function interlacedPng(width, height, colorType, bitDepth, pixel, idat) {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = bitDepth;
+    ihdr[9] = colorType;
+    ihdr[12] = 1; // Adam7
+    const raw = interlacedRaw(width, height, bitDepth, pixel);
+    return {
+        raw,
+        png: Buffer.concat([
+            Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+            chunk("IHDR", ihdr),
+            chunk("IDAT", idat || zlib.deflateSync(raw)),
+            chunk("IEND", Buffer.alloc(0))
+        ])
+    };
+}
+
+describe("utils/image-guard: interlaced PNG image data", () => {
+    const CHANNELS = { 0: 1, 2: 3, 4: 2, 6: 4 };
+
+    it("computes the exact Adam7 raw size, agreeing with pngjs on every size and format", () => {
+        for (const [colorType, bitDepth] of [
+            [6, 8],
+            [2, 8],
+            [0, 1],
+            [0, 4],
+            [4, 8],
+            [6, 16]
+        ]) {
+            const max = (1 << bitDepth) - 1;
+            for (let w = 1; w <= 17; w++) {
+                for (let h = 1; h <= 17; h++) {
+                    const pixel = (x, y) =>
+                        Array.from({ length: CHANNELS[colorType] }, (_, c) => (x * 7 + y * 13 + c * 5) % (max + 1));
+                    const { png, raw } = interlacedPng(w, h, colorType, bitDepth, pixel);
+                    expect(guard.interlacedRawSize(w, h, bitDepth, colorType)).toBe(raw.length);
+                    // A legitimate interlaced image passes and still decodes.
+                    expect(guard.assertPngDimensions(png)).toEqual({ width: w, height: h });
+                    const decoded = PNG.sync.read(png);
+                    expect([decoded.width, decoded.height]).toEqual([w, h]);
+                }
+            }
+        }
+    });
+
+    it("decodes a small interlaced RGB image pixel for pixel after the guard", () => {
+        const colours = [
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [255, 255, 0],
+            [0, 255, 255],
+            [255, 0, 255],
+            [10, 20, 30],
+            [200, 100, 50],
+            [128, 128, 128]
+        ];
+        const { png } = interlacedPng(3, 3, 2, 8, (x, y) => colours[y * 3 + x]);
+        guard.assertImageDimensions(png);
+        const decoded = PNG.sync.read(png);
+        for (let i = 0; i < 9; i++) {
+            expect(Array.from(decoded.data.subarray(i * 4, i * 4 + 4))).toEqual([...colours[i], 255]);
+        }
+    });
+
+    it("refuses an interlaced 8x8 PNG whose image data inflates to 64 MB, without inflating it", () => {
+        // 64 MB of zeros deflate to ~64 KB: a decompression bomb behind an
+        // 8x8 header. pngjs inflates interlaced data without a size limit.
+        const bomb = zlib.deflateSync(Buffer.alloc(64 * 1024 * 1024));
+        const { png } = interlacedPng(8, 8, 6, 8, () => [0, 0, 0, 0], bomb);
+        expect(png.length).toBeLessThan(1024 * 1024);
+        const before = process.memoryUsage().arrayBuffers;
+        let err = null;
+        try {
+            guard.assertPngDimensions(png);
+        } catch (e) {
+            err = e;
+        }
+        expect(err).not.toBeNull();
+        expect(err.code).toBe("EIMAGETOOLARGE");
+        expect(err.message).toMatch(/inflates to more than the 271 bytes a 8x8 image holds/);
+        expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(16 * 1024 * 1024);
+        // ...and through the format-sniffing entry point as well.
+        expect(() => guard.assertImageDimensions(png)).toThrow(/inflates to more than/);
+    });
+
+    it("refuses an interlaced PNG with one byte too many, accepts the exact size", () => {
+        const pixel = () => [1, 2, 3, 4];
+        const exact = interlacedPng(5, 5, 6, 8, pixel);
+        expect(() => guard.assertPngDimensions(exact.png)).not.toThrow();
+        const over = interlacedPng(5, 5, 6, 8, pixel, zlib.deflateSync(Buffer.concat([exact.raw, Buffer.alloc(1)])));
+        expect(() => guard.assertPngDimensions(over.png)).toThrow(/inflates to more than/);
+    });
+
+    it("leaves interlaced image data that is not a zlib stream to the decoder", () => {
+        const { png } = interlacedPng(4, 4, 6, 8, () => [0, 0, 0, 0], Buffer.from("definitely not zlib"));
+        expect(guard.assertPngDimensions(png)).toEqual({ width: 4, height: 4 });
+        expect(() => PNG.sync.read(png)).toThrow();
+    });
+
+    it("does not inflate non-interlaced PNGs (pngjs bounds those itself)", () => {
+        const png = PNG.sync.write(new PNG({ width: 4, height: 4 }));
+        const spy = jest.spyOn(zlib, "inflateSync");
+        try {
+            guard.assertPngDimensions(png);
+            expect(spy).not.toHaveBeenCalled();
+        } finally {
+            spy.mockRestore();
+        }
+    });
+});
