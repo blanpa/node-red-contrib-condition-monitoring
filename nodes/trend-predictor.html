@@ -165,7 +165,7 @@
                     <div class="cm-config-item">
                         <label>Time Window (default: 1 sec)</label>
                         <input type="number" id="node-input-timeWindow" min="1" value="1">
-                        <div class="cm-help-text">Window for rate calculation</div>
+                        <div class="cm-help-text">Window for rate calculation: the rate is the least-squares slope over the samples of the last N seconds (the last two samples when the window holds fewer than two)</div>
                     </div>
                     <div class="cm-config-item">
                         <label>Anomaly Threshold</label>
@@ -331,7 +331,7 @@
         <br><b>Use case:</b> Predictive maintenance, remaining lifetime estimation</dd>
         
         <dt><b>Rate of Change</b></dt>
-        <dd>Calculates instantaneous rate (1st derivative) and acceleration (2nd derivative).
+        <dd>Calculates the rate of change (1st derivative) over the time window and the acceleration (2nd derivative).
         <br><b>Units:</b> Absolute (/s) or Percentage (%/s)
         <br><b>Use case:</b> Detect sudden changes, monitor degradation speed</dd>
     </dl>
@@ -433,14 +433,21 @@ msg.payload = {
     <h3>Rate of Change Output</h3>
     <dl>
         <dt>msg.rateOfChange <span class="property-type">number</span></dt>
-        <dd>Current rate per second
+        <dd>Rate per second: the least-squares slope over the samples of the last <i>Time Window</i> seconds, i.e. the
+        average rate over the window. When the window holds fewer than two samples (a stream slower than the window), the
+        slope between the last two samples. <code>null</code> for the first sample.
         <br><b>Absolute:</b> Units/second (e.g., °C/s)
-        <br><b>Percentage:</b> %/second relative to previous value</dd>
-        
+        <br><b>Percentage:</b> %/second relative to the first value of the samples used</dd>
+
         <dt>msg.acceleration <span class="property-type">number</span></dt>
-        <dd>Rate of change of the rate (2nd derivative)
+        <dd>Rate of change of the rate (2nd derivative, units/s²) from a quadratic fit over the same samples, or over the
+        last three samples when the window holds fewer than three — available from the third sample on, whatever the
+        window. <code>null</code> before that.
         <br>Positive: Rate is increasing
         <br>Negative: Rate is decreasing</dd>
+
+        <dt>msg.rateSamples <span class="property-type">number</span></dt>
+        <dd>Number of samples the rate was fitted over (0 while there is no rate yet)</dd>
         
         <dt>msg.isAnomalous <span class="property-type">boolean</span></dt>
         <dd>True if |rateOfChange| exceeds configured threshold</dd>

@@ -99,6 +99,7 @@ module.exports = function (RED) {
         this.previousValue = null;
         this.previousTimestamp = null;
         this.rocHistory = [];
+        this.timeUnit = null;
 
         // ---- Groups ----
         // The state lives as plain fields on the node (every mode reads them
@@ -110,6 +111,7 @@ module.exports = function (RED) {
             "previousValue",
             "previousTimestamp",
             "rocHistory",
+            "timeUnit",
             "sensorBuffers",
             "sensorTimestamps",
             "sensorPrevious"
@@ -121,6 +123,9 @@ module.exports = function (RED) {
                 previousValue: null,
                 previousTimestamp: null,
                 rocHistory: [],
+                // Unit of this stream's numeric msg.timestamp once decided:
+                // "ms" or "s" (epoch seconds), null = not yet (resolveTimestamp)
+                timeUnit: null,
                 // (prototype-less: sensor names come straight from the payload,
                 // and a sensor called "constructor" must not resolve to an
                 // inherited member)
@@ -153,13 +158,34 @@ module.exports = function (RED) {
         }
 
         // What of one group survives a restart
-        const PERSISTED_FIELDS = ["buffer", "timestamps", "previousValue", "previousTimestamp", "rocHistory"];
+        const PERSISTED_FIELDS = [
+            "buffer",
+            "timestamps",
+            "previousValue",
+            "previousTimestamp",
+            "rocHistory",
+            "timeUnit"
+        ];
         function restoreInto(target, saved) {
             target.buffer = saved.buffer;
             target.timestamps = Array.isArray(saved.timestamps) ? saved.timestamps : [];
             target.previousValue = saved.previousValue !== undefined ? saved.previousValue : null;
             target.previousTimestamp = saved.previousTimestamp !== undefined ? saved.previousTimestamp : null;
             target.rocHistory = Array.isArray(saved.rocHistory) ? saved.rocHistory : [];
+            target.timeUnit = saved.timeUnit === "ms" || saved.timeUnit === "s" ? saved.timeUnit : null;
+            // Saved under a larger window size: keep the newest samples.
+            trimToWindow(target);
+        }
+
+        // Cut a buffer (and its timestamps) to the newest windowSize samples.
+        // The whole excess goes at once: dropping one sample per message kept a
+        // buffer restored from a larger window overlong forever, and the fit
+        // read hundreds of stale samples.
+        function trimToWindow(target) {
+            if (target.buffer.length > node.windowSize) target.buffer = target.buffer.slice(-node.windowSize);
+            if (target.timestamps.length > node.windowSize) {
+                target.timestamps = target.timestamps.slice(-node.windowSize);
+            }
         }
 
         // Initialize state persistence using helper
@@ -403,31 +429,207 @@ module.exports = function (RED) {
             return filtered;
         }
 
-        // Robust slope calculation using Theil-Sen estimator (median of the
-        // pairwise slopes). `x` are the sample positions; omitted = unit spacing.
+        // Robust slope: the Theil-Sen estimator, the median of the slopes of
+        // all pairs (i, j) with x[i] < x[j] (the upper median for an even
+        // count). `x` are the sample positions; omitted = unit spacing.
+        //
+        // Every pair of every sample counts at any window size. Up to
+        // THEIL_SEN_DIRECT_MAX samples the slopes are listed and sorted; above
+        // that the median is found without listing them (theilSenBySearch),
+        // in O(n log n) per step. (It used to subsample above 50 samples —
+        // every floor(n/25)-th point — so at window 1000 the slope rested on
+        // 25 points while the confidence interval assumed 1000.)
+        const THEIL_SEN_DIRECT_MAX = 64;
+
         function robustSlope(data, x) {
-            if (data.length < 2) return 0;
-
-            const slopes = [];
-            // For efficiency, sample pairs if data is large
-            const step = data.length > 50 ? Math.floor(data.length / 25) : 1;
-
-            for (let i = 0; i < data.length; i += step) {
-                for (let j = i + 1; j < data.length; j += step) {
-                    const dx = x ? x[j] - x[i] : j - i;
-                    if (dx > 0) {
-                        slopes.push((data[j] - data[i]) / dx);
+            const n = data.length;
+            if (n < 2) return 0;
+            const pos = x || indexPositions(n, 1).x;
+            if (n <= THEIL_SEN_DIRECT_MAX) {
+                const slopes = [];
+                for (let i = 0; i < n; i++) {
+                    for (let j = i + 1; j < n; j++) {
+                        const dx = pos[j] - pos[i];
+                        if (dx > 0) slopes.push((data[j] - data[i]) / dx);
+                        else if (dx < 0) slopes.push((data[i] - data[j]) / -dx);
                     }
                 }
+                if (slopes.length === 0) return 0;
+                slopes.sort(function (a, b) {
+                    return a - b;
+                });
+                return slopes[Math.floor(slopes.length / 2)];
             }
+            return theilSenBySearch(data, pos);
+        }
 
-            if (slopes.length === 0) return 0;
-
-            // Return median slope
-            slopes.sort(function (a, b) {
-                return a - b;
+        /**
+         * Theil-Sen median slope without listing the n²/2 pairwise slopes.
+         *
+         * A pair (i, j) with x[i] < x[j] has a slope above θ exactly when
+         * r[j] > r[i] for r = y − θ·x, so the number of slopes above θ is the
+         * number of ascending pairs of r taken in x order — counted by a merge
+         * sort in O(n log n). Bisecting θ on that count brackets the median
+         * slope; it stops once the bracket is 1e-7 of a few standard errors of
+         * the slope wide, i.e. far below the estimator's own uncertainty, or
+         * after 80 steps.
+         */
+        function theilSenBySearch(data, x) {
+            const n = data.length;
+            // x order (stable); samples sharing an x are a tie group whose
+            // internal pairs have no slope and must not be counted.
+            const order = new Array(n);
+            for (let i = 0; i < n; i++) order[i] = i;
+            order.sort(function (a, b) {
+                return x[a] - x[b] || a - b;
             });
-            return slopes[Math.floor(slopes.length / 2)];
+            const xs = new Float64Array(n);
+            const ys = new Float64Array(n);
+            for (let i = 0; i < n; i++) {
+                xs[i] = x[order[i]];
+                ys[i] = data[order[i]];
+            }
+            const groupEnds = [];
+            let tiedPairs = 0;
+            let minDx = Infinity;
+            for (let i = 1; i <= n; i++) {
+                if (i === n || xs[i] !== xs[i - 1]) {
+                    groupEnds.push(i);
+                    const start = groupEnds.length > 1 ? groupEnds[groupEnds.length - 2] : 0;
+                    const g = i - start;
+                    tiedPairs += (g * (g - 1)) / 2;
+                    if (i < n) minDx = Math.min(minDx, xs[i] - xs[i - 1]);
+                }
+            }
+            const totalPairs = (n * (n - 1)) / 2 - tiedPairs;
+            if (totalPairs <= 0) return 0;
+            const k = Math.floor(totalPairs / 2); // 0-based rank of the upper median
+
+            const r = new Float64Array(n);
+            const buf = new Float64Array(n);
+            // Number of slopes above θ.
+            const countAbove = function (theta) {
+                for (let i = 0; i < n; i++) r[i] = ys[i] - theta * xs[i];
+                // Within a tie group sort descending: its internal pairs are then
+                // never ascending, so they are not counted.
+                let start = 0;
+                for (let g = 0; g < groupEnds.length; g++) {
+                    const end = groupEnds[g];
+                    if (end - start > 1) {
+                        const part = Array.prototype.slice.call(r, start, end).sort(function (a, b) {
+                            return b - a;
+                        });
+                        for (let i = start; i < end; i++) r[i] = part[i - start];
+                    }
+                    start = end;
+                }
+                return countAscendingPairs(r, buf, n);
+            };
+            // #slopes ≤ θ = totalPairs − countAbove(θ); the median is the
+            // smallest θ with #slopes ≤ θ > k.
+            const atMostK = function (theta) {
+                return totalPairs - countAbove(theta) <= k;
+            };
+
+            // Bracket: start a few least-squares standard errors around the
+            // least-squares slope, widen until it holds the median.
+            const ls = leastSquaresSlope(data, x);
+            let meanX = 0;
+            for (let i = 0; i < n; i++) meanX += xs[i];
+            meanX /= n;
+            let sxx = 0;
+            let meanY = 0;
+            for (let i = 0; i < n; i++) {
+                sxx += (xs[i] - meanX) * (xs[i] - meanX);
+                meanY += ys[i];
+            }
+            meanY /= n;
+            let ssRes = 0;
+            for (let i = 0; i < n; i++) {
+                const e = ys[i] - (meanY + ls * (xs[i] - meanX));
+                ssRes += e * e;
+            }
+            const se = sxx > 0 ? Math.sqrt(ssRes / Math.max(1, n - 2) / sxx) : 0;
+            let half = Math.max(4 * se, 1e-9 * Math.abs(ls), Number.MIN_VALUE * 1e10);
+            // No pairwise slope exceeds (max y − min y) / smallest x step.
+            let yMin = Infinity;
+            let yMax = -Infinity;
+            for (let i = 0; i < n; i++) {
+                if (ys[i] < yMin) yMin = ys[i];
+                if (ys[i] > yMax) yMax = ys[i];
+            }
+            const bound = Number.isFinite(minDx) && minDx > 0 ? (yMax - yMin) / minDx : Infinity;
+            let lo = ls - half;
+            let hi = ls + half;
+            while (!atMostK(lo) && half < 2 * bound + 1) {
+                half *= 4;
+                lo = ls - half;
+            }
+            while (atMostK(hi) && half < 2 * bound + 1) {
+                half *= 4;
+                hi = ls + half;
+            }
+            if (!atMostK(lo)) lo = -bound - 1;
+            if (atMostK(hi)) hi = bound + 1;
+
+            // 1e-7 of the starting bracket (or of the slope's standard error,
+            // when the bracket had to be widened): far below the estimator's
+            // own uncertainty.
+            const tolerance = Math.min(hi - lo, se > 0 ? 8 * se : Infinity) * 1e-7;
+            for (let step = 0; step < 80 && hi - lo > tolerance; step++) {
+                const mid = lo + (hi - lo) / 2;
+                if (mid <= lo || mid >= hi) break;
+                if (atMostK(mid)) lo = mid;
+                else hi = mid;
+            }
+            return hi;
+        }
+
+        // Pairs i < j with a[i] < a[j], by a bottom-up merge sort (sorts `a`):
+        // insertion sort on runs of 8, then merges.
+        function countAscendingPairs(a, buf, n) {
+            const RUN = 8;
+            let count = 0;
+            for (let left = 0; left < n; left += RUN) {
+                const right = Math.min(left + RUN, n);
+                for (let i = left + 1; i < right; i++) {
+                    const v = a[i];
+                    let j = i - 1;
+                    // every run element left of i that is below v forms a pair
+                    while (j >= left && a[j] >= v) {
+                        a[j + 1] = a[j];
+                        j--;
+                    }
+                    count += j - left + 1;
+                    a[j + 1] = v;
+                }
+            }
+            let src = a;
+            let dst = buf;
+            for (let width = RUN; width < n; width *= 2) {
+                for (let left = 0; left < n; left += 2 * width) {
+                    const mid = Math.min(left + width, n);
+                    const right = Math.min(left + 2 * width, n);
+                    let i = left;
+                    let j = mid;
+                    let out = left;
+                    while (i < mid && j < right) {
+                        if (src[i] < src[j]) {
+                            // src[i] is below src[j] and every later right-half value
+                            count += right - j;
+                            dst[out++] = src[i++];
+                        } else {
+                            dst[out++] = src[j++];
+                        }
+                    }
+                    while (i < mid) dst[out++] = src[i++];
+                    while (j < right) dst[out++] = src[j++];
+                }
+                const t = src;
+                src = dst;
+                dst = t;
+            }
+            return count;
         }
 
         // Least-squares slope of data over positions x
@@ -583,6 +785,15 @@ module.exports = function (RED) {
          * @param {number[]} raw - the series the residuals are measured on
          * @param {number[]} x - sample positions
          */
+        // Variance of the fitted slope and level relative to σ²/Sxx and σ²/n of
+        // an ordinary least-squares fit to independent samples. The fit runs on
+        // the 5-point median-filtered series, whose noise is correlated over
+        // neighbouring samples; the Theil-Sen / least-squares blend and the
+        // median-of-offsets level fitted to it vary ≈ 1.25× as much (Monte
+        // Carlo, Gaussian noise, windows 20 … 1000). Without it the interval
+        // covered ≈ 91 % at a nominal 95 %.
+        const FIT_VARIANCE_FACTOR = 1.25;
+
         function fitTrend(filtered, raw, x) {
             const n = filtered.length;
             const xLast = x[n - 1];
@@ -609,23 +820,27 @@ module.exports = function (RED) {
             }
             const rSquared = ssTot > 0 ? Math.max(0, 1 - ssRes / ssTot) : 0;
 
-            //   var(level) = σ² (1/n + x̄²/Sxx)   (level is the fit at the last index)
-            //   var(slope) = σ² / Sxx,  Sxx = Σ(x − x̄)²  (n(n²-1)/12 for unit spacing)
-            const sigma2 = ssRes / Math.max(1, n - 2);
+            //   var(slope) = k·σ² / Sxx,  Sxx = Σ(x − x̄)²  (n(n²-1)/12 for unit spacing)
+            //   var(level) = k·σ² (1/n + d²/Sxx),  d = xLast − x̄  (level is the fit at the last position)
+            //   cov(level, slope) = d · var(slope)  (the level carries the slope error over d)
+            // k = FIT_VARIANCE_FACTOR, see there.
+            const sigma2 = (FIT_VARIANCE_FACTOR * ssRes) / Math.max(1, n - 2);
             let xMean = 0;
             for (let i = 0; i < n; i++) xMean += x[i];
             xMean /= n;
             let sxx = 0;
             for (let i = 0; i < n; i++) sxx += (x[i] - xMean) * (x[i] - xMean);
             const xBarDist = xLast - xMean;
+            const varSlope = sigma2 / sxx;
 
             return {
                 slope: slope,
                 currentLevel: currentLevel,
                 xLast: xLast,
                 rSquared: rSquared,
-                varLevel: sigma2 * (1 / n + (xBarDist * xBarDist) / sxx),
-                varSlope: sigma2 / sxx,
+                varLevel: sigma2 / n + xBarDist * xBarDist * varSlope,
+                varSlope: varSlope,
+                covLevelSlope: xBarDist * varSlope,
                 linearSlopeValue: linearSlopeValue,
                 robustSlopeValue: robustSlopeValue
             };
@@ -803,27 +1018,35 @@ module.exports = function (RED) {
                 };
             }
 
-            // Exponential growth is a straight line in ln(y)
+            // Exponential growth or decay is a straight line in ln(y). It is
+            // fitted on the *raw* values — positive, also for a falling
+            // indicator (decay towards a lower threshold) — and mirrored in the
+            // log domain: u = sign · ln(y), rising to sign · ln(threshold).
+            // (Mirroring first made a falling series negative, which has no
+            // logarithm, and the model silently fell back to linear.)
             let logDomain = false;
+            let modelFallback = null;
             if (method === "exponential") {
                 const positive =
-                    threshold > 0 &&
-                    data.every(function (v) {
+                    failureThreshold > 0 &&
+                    validData.every(function (v) {
                         return v > 0;
                     });
                 if (positive) {
-                    data = data.map(Math.log);
-                    threshold = Math.log(threshold);
+                    data = validData.map(function (v) {
+                        return sign * Math.log(v);
+                    });
+                    threshold = sign * Math.log(failureThreshold);
                     logDomain = true;
                 } else {
-                    debugLog(
-                        "RUL: exponential model needs positive values rising to a positive threshold - using linear"
-                    );
+                    modelFallback =
+                        "exponential model needs positive values and a positive failure threshold - fitted linear instead";
+                    warnOnce("exponential-fallback", "RUL: " + modelFallback);
                     method = "linear";
                 }
             }
             const toOriginal = function (v) {
-                return sign * (logDomain ? Math.exp(v) : v);
+                return logDomain ? Math.exp(sign * v) : sign * v;
             };
 
             // Step 1: Apply median filter to remove outliers
@@ -856,6 +1079,7 @@ module.exports = function (RED) {
             const rSquared = fit.rSquared;
             const varLevel = fit.varLevel;
             const varSlope = fit.varSlope;
+            const covLevelSlope = fit.covLevelSlope;
             const linearSlopeValue = fit.linearSlopeValue;
             const robustSlopeValue = fit.robustSlopeValue;
 
@@ -874,8 +1098,9 @@ module.exports = function (RED) {
                     slope.toFixed(4)
             );
 
-            // Slope in original units per sample (instantaneous for the exponential model)
-            const slopeOriginal = sign * (logDomain ? slope * Math.exp(currentLevel) : slope);
+            // Slope in original units per sample (instantaneous for the
+            // exponential model: d/dx exp(sign·u) = sign · slope · y)
+            const slopeOriginal = sign * slope * (logDomain ? toOriginal(currentLevel) : 1);
             // Direction of the raw signal, as reported before
             const signalTrend =
                 !falling || result.trend === "stable"
@@ -889,7 +1114,9 @@ module.exports = function (RED) {
             // the whole window is below floating-point resolution of the level.
             const scale = Math.max(Math.abs(currentLevel), Math.abs(threshold), Number.MIN_VALUE);
             const negligible = Math.abs(slope) * xLast <= 1e-12 * scale;
-            const significant = !negligible && Math.abs(slope) > 2 * Math.sqrt(varSlope);
+            // (2 plain least-squares standard errors, as trendLabel tests -
+            // without the variance factor the interval uses)
+            const significant = !negligible && Math.abs(slope) > 2 * Math.sqrt(varSlope / FIT_VARIANCE_FACTOR);
             if (!(slope > 0) || !significant) {
                 return {
                     rul: Infinity,
@@ -899,6 +1126,7 @@ module.exports = function (RED) {
                     percentDegraded: percentOf(smoothedCurrentValue),
                     trend: significant && slope < 0 ? "improving" : "stable",
                     model: method,
+                    modelFallback: modelFallback,
                     direction: falling ? "falling" : "rising",
                     smoothedValue: smoothedCurrentValue,
                     rawSlope: sign * linearSlopeValue,
@@ -991,6 +1219,7 @@ module.exports = function (RED) {
                         degradationRate: finiteOrNull(slopeOriginal),
                         trend: signalTrend,
                         model: method,
+                        modelFallback: modelFallback,
                         direction: falling ? "falling" : "rising",
                         timeBased: positions.timeBased,
                         timeBaseFallback: timeBaseFallback,
@@ -1005,10 +1234,15 @@ module.exports = function (RED) {
                 timeToFailure = stepsToFailure * avgInterval;
 
                 // Interval for the *crossing time*, not for the next observation:
-                // delta method on t = (T - level) / slope. The slope term grows
-                // with the distance to the threshold, which is what makes a
-                // far-off failure genuinely more uncertain.
-                const varSteps = varLevel / (slope * slope) + (gap * gap * varSlope) / Math.pow(slope, 4);
+                // delta method on t = (T - level) / slope, so
+                //   var(t) = (var(level) + 2t·cov(level, slope) + t²·var(slope)) / slope².
+                // The slope term grows with the distance to the threshold, which
+                // is what makes a far-off failure genuinely more uncertain. The
+                // covariance term is positive (the level at the last sample moves
+                // with the slope) and used to be missing.
+                const varSteps =
+                    (varLevel + 2 * stepsToFailure * covLevelSlope + stepsToFailure * stepsToFailure * varSlope) /
+                    (slope * slope);
                 const marginSteps = zScore * Math.sqrt(Math.max(0, varSteps));
 
                 rulLower = (stepsToFailure - marginSteps) * avgInterval;
@@ -1032,7 +1266,8 @@ module.exports = function (RED) {
                 status: status,
                 percentDegraded: percentOf(currentLevelOriginal),
                 degradationRate: finiteOrNull(slopeOriginal),
-                growthRate: logDomain ? finiteOrNull(slope) : undefined,
+                growthRate: logDomain ? finiteOrNull(sign * slope) : undefined,
+                modelFallback: modelFallback,
                 trend: signalTrend,
                 model: method,
                 direction: falling ? "falling" : "rising",
@@ -1064,8 +1299,7 @@ module.exports = function (RED) {
             node.timestamps.push(timestamp);
 
             if (node.buffer.length > node.windowSize) {
-                node.buffer.shift();
-                node.timestamps.shift();
+                trimToWindow(node);
             }
 
             // Persist state periodically (every 10th sample to reduce overhead)
@@ -1122,6 +1356,9 @@ module.exports = function (RED) {
                     confidenceLevel: rulResult.confidenceLevel,
                     status: rulResult.status,
                     model: rulResult.model,
+                    // why the configured model was not used (exponential on
+                    // non-positive data), null when it was
+                    modelFallback: rulResult.modelFallback || null,
                     direction: rulResult.direction,
                     // How the time axis was built: over the timestamps, or over the
                     // sample index (no usable timestamps, or a fallback after the
@@ -1202,8 +1439,7 @@ module.exports = function (RED) {
             node.timestamps.push(timestamp);
 
             if (node.buffer.length > node.windowSize) {
-                node.buffer.shift();
-                node.timestamps.shift();
+                trimToWindow(node);
             }
 
             // Persist state periodically (every 10th sample to reduce overhead)
@@ -1269,58 +1505,104 @@ module.exports = function (RED) {
             return { normal: outputMsg, anomaly: null };
         }
 
+        // Upper bound on the rate-of-change history, whatever the time window:
+        // a long window on a fast stream must not grow without limit.
+        const MAX_ROC_HISTORY = 10000;
+
+        /**
+         * Least-squares polynomial fit of value over time (seconds from the
+         * first sample) of degree 1 or 2. Returns the slope at the window's
+         * centre (degree 1) or twice the quadratic coefficient (degree 2), or
+         * null when the times do not spread (all equal).
+         */
+        function timeFit(samples, degree) {
+            const n = samples.length;
+            const t0 = samples[0].timestamp;
+            let tMean = 0;
+            let vMean = 0;
+            for (let i = 0; i < n; i++) {
+                tMean += (samples[i].timestamp - t0) / 1000;
+                vMean += samples[i].value;
+            }
+            tMean /= n;
+            vMean /= n;
+            // centred powers keep the normal equations well conditioned
+            let s2 = 0;
+            let s3 = 0;
+            let s4 = 0;
+            let sv1 = 0;
+            let sv2 = 0;
+            for (let i = 0; i < n; i++) {
+                const u = (samples[i].timestamp - t0) / 1000 - tMean;
+                const dv = samples[i].value - vMean;
+                const u2 = u * u;
+                s2 += u2;
+                s3 += u2 * u;
+                s4 += u2 * u2;
+                sv1 += u * dv;
+                sv2 += u2 * dv;
+            }
+            if (!(s2 > 0)) return null;
+            if (degree === 1) return sv1 / s2;
+            // v ≈ a + b·u + c·(u² − s2/n): orthogonal to the constant term
+            const q4 = s4 - (s2 * s2) / n;
+            const det = s2 * q4 - s3 * s3;
+            if (!(Math.abs(det) > 1e-12 * s2 * Math.abs(q4)) || !(q4 > 0)) return null;
+            const c = (s2 * sv2 - s3 * sv1) / det;
+            return 2 * c;
+        }
+
         // Process Rate of Change with configurable threshold (for msg.config override)
+        //
+        // rateOfChange is the least-squares slope over the samples of the last
+        // `timeWindow` seconds (the average rate over the window); with fewer
+        // than two samples in the window it is the slope between the last two
+        // samples. acceleration is the second derivative of a quadratic fit
+        // over the same samples, or over the last three when the window holds
+        // fewer. The history always keeps the last three samples, so a stream
+        // slower than the window still gets both.
         function processRateOfChangeWithConfig(msg, value, timestamp, rocThreshold) {
+            if (node.rocHistory.length === 0 && node.previousValue !== null && node.previousTimestamp !== null) {
+                // state persisted before the history was kept
+                node.rocHistory.push({ value: node.previousValue, timestamp: node.previousTimestamp });
+            }
             node.rocHistory.push({ value: value, timestamp: timestamp });
 
             const windowMs = node.timeWindow * 1000;
-            node.rocHistory = node.rocHistory.filter(function (h) {
-                return timestamp - h.timestamp <= windowMs;
-            });
+            const history = node.rocHistory;
+            let firstInWindow = history.length;
+            while (firstInWindow > 0 && timestamp - history[firstInWindow - 1].timestamp <= windowMs) {
+                firstInWindow--;
+            }
+            // Keep the window, but never fewer than the last three samples.
+            const keepFrom = Math.max(0, Math.min(firstInWindow, history.length - 3), history.length - MAX_ROC_HISTORY);
+            if (keepFrom > 0) node.rocHistory = history.slice(keepFrom);
+            const kept = node.rocHistory;
+            const inWindow = kept.length - Math.max(0, firstInWindow - keepFrom);
 
             let rateOfChange = null;
             let isAnomalous = false;
             let acceleration = null;
+            let rateSamples = 0;
 
-            if (node.previousValue !== null && node.previousTimestamp !== null) {
-                const timeDiff = (timestamp - node.previousTimestamp) / 1000;
-                const valueDiff = value - node.previousValue;
-
-                if (timeDiff > 0) {
+            if (kept.length >= 2) {
+                const rateSet = inWindow >= 2 ? kept.slice(kept.length - inWindow) : kept.slice(-2);
+                const slope = timeFit(rateSet, 1);
+                if (slope !== null) {
+                    rateSamples = rateSet.length;
                     if (node.rocMethod === "absolute") {
-                        rateOfChange = valueDiff / timeDiff;
+                        rateOfChange = slope;
                     } else if (node.rocMethod === "percentage") {
-                        if (node.previousValue !== 0) {
-                            rateOfChange = ((valueDiff / Math.abs(node.previousValue)) * 100) / timeDiff;
-                        }
+                        // relative to the value at the start of the window
+                        const reference = rateSet[0].value;
+                        if (reference !== 0) rateOfChange = (slope / Math.abs(reference)) * 100;
                     }
                 }
 
-                if (node.rocHistory.length >= 3) {
-                    const rates = [];
-                    for (let i = 1; i < node.rocHistory.length; i++) {
-                        const dt = (node.rocHistory[i].timestamp - node.rocHistory[i - 1].timestamp) / 1000;
-                        const dv = node.rocHistory[i].value - node.rocHistory[i - 1].value;
-                        if (dt > 0) {
-                            rates.push(dv / dt);
-                        }
-                    }
-                    // (a zero-length interval drops a rate; then the last three
-                    // samples no longer line up with the last two rates)
-                    if (rates.length !== node.rocHistory.length - 1) {
-                        rates.length = 0;
-                    }
-
-                    if (rates.length >= 2) {
-                        // Each rate belongs to the midpoint of its interval; the
-                        // two midpoints are half the span of the last three
-                        // samples apart.
-                        const h = node.rocHistory;
-                        const span = (h[h.length - 1].timestamp - h[h.length - 3].timestamp) / 1000;
-                        if (span > 0) {
-                            acceleration = (rates[rates.length - 1] - rates[rates.length - 2]) / (span / 2);
-                        }
-                    }
+                if (kept.length >= 3) {
+                    const accelSet = inWindow >= 3 ? kept.slice(kept.length - inWindow) : kept.slice(-3);
+                    // (three samples with a repeated timestamp have no curvature)
+                    acceleration = timeFit(accelSet, 2);
                 }
 
                 if (rocThreshold !== null && rateOfChange !== null) {
@@ -1338,6 +1620,7 @@ module.exports = function (RED) {
                 isAnomalous: isAnomalous,
                 method: node.rocMethod,
                 timeWindow: node.timeWindow,
+                rateSamples: rateSamples,
                 timestamp: timestamp
             };
 
@@ -1376,6 +1659,15 @@ module.exports = function (RED) {
         // anything else falls back to the arrival time. Epoch seconds are
         // converted (with a warning): taken as ms they put every interval a
         // thousand times too short, and the RUL in hours a thousand times too.
+        //
+        // Whether a number is ms or epoch seconds is decided once per stream
+        // (group) and then kept: a relative millisecond clock (device uptime)
+        // crosses 1e9 after 11.6 days and must not turn into "epoch seconds"
+        // there — that multiplied every later interval, and the RUL, by 1000.
+        // The first numeric timestamp decides: in [1e9, 1e11) it is seconds,
+        // unless the group already holds timestamps (restored state, a stream
+        // decided before the unit was tracked), in which case the reading that
+        // continues them wins.
         function resolveTimestamp(raw) {
             let ms = null;
             if (typeof raw === "number" && Number.isFinite(raw)) ms = raw;
@@ -1389,7 +1681,10 @@ module.exports = function (RED) {
                 }
             }
             if (ms === null) return Date.now();
-            if (ms >= EPOCH_SECONDS_MIN && ms < EPOCH_SECONDS_MAX) {
+            if (node.timeUnit !== "ms" && node.timeUnit !== "s") {
+                node.timeUnit = decideTimeUnit(ms);
+            }
+            if (node.timeUnit === "s") {
                 warnOnce(
                     "epoch-seconds",
                     "msg.timestamp looks like epoch seconds (" +
@@ -1399,6 +1694,29 @@ module.exports = function (RED) {
                 return ms * 1000;
             }
             return ms;
+        }
+
+        function decideTimeUnit(raw) {
+            if (!(raw >= EPOCH_SECONDS_MIN && raw < EPOCH_SECONDS_MAX)) return "ms";
+            const last = lastKnownTimestamp();
+            if (last === null) return "s";
+            return Math.abs(raw * 1000 - last) < Math.abs(raw - last) ? "s" : "ms";
+        }
+
+        // Newest timestamp (ms) the active group holds, or null.
+        function lastKnownTimestamp() {
+            let last = null;
+            const consider = function (t) {
+                if (Number.isFinite(t) && (last === null || t > last)) last = t;
+            };
+            if (node.timestamps.length > 0) consider(node.timestamps[node.timestamps.length - 1]);
+            consider(node.previousTimestamp);
+            if (node.rocHistory.length > 0) consider(node.rocHistory[node.rocHistory.length - 1].timestamp);
+            Object.keys(node.sensorTimestamps).forEach(function (name) {
+                const list = node.sensorTimestamps[name];
+                if (list.length > 0) consider(list[list.length - 1]);
+            });
+            return last;
         }
 
         // Per-message override that must be a finite number; a malformed one
@@ -1632,7 +1950,10 @@ module.exports = function (RED) {
                 switchGroup(msg);
 
                 if (msg.reset === true) {
+                    // The data goes; the time base of the stream's clock stays.
+                    const timeUnit = node.timeUnit;
                     Object.assign(node, freshGroupState());
+                    node.timeUnit = timeUnit;
                     node.status({ fill: "blue", shape: "ring", text: activeMode + " - reset" });
                     done();
                     return;
