@@ -165,7 +165,27 @@
     <ul>
         <li><code>msg.prediction</code> — model output tensor (flat or nested).</li>
         <li><code>msg.mlInference.outputShape</code> — tensor shape (set by ml-inference).</li>
-        <li><code>msg.image</code> — optional source image (PNG buffer) to draw on.</li>
+        <li><code>msg.image</code> — optional source image (PNG buffer) to draw on. If it
+        cannot be decoded the frame is drawn on a blank canvas and the node warns; an image
+        above 50 megapixels, or an interlaced PNG whose data inflates past its declared size,
+        fails the frame.</li>
+    </ul>
+    <h3>Tensor layout</h3>
+    <ul>
+        <li>4-D outputs (<b>segmentation</b>, <b>instances</b>, <b>heatmap</b>, <b>anomaly</b>)
+        are read as <b>NCHW</b> — <code>[1, C, H, W]</code>, the layout of the bundled ONNX
+        models. An NHWC output (<code>[1, H, W, C]</code>, common in TF.js / TFLite exports)
+        is not detected; transpose it to NCHW first.</li>
+        <li><b>segmentation</b> with one channel (<code>[1, 1, H, W]</code>) is a binary mask:
+        values in 0…1 (sigmoid probabilities) above 0.5 are class 1; if any value lies outside
+        0…1 the channel is treated as logits and values above 0 are class 1. With several
+        channels each pixel gets the arg-max class.</li>
+        <li><b>classification</b>: raw logits are turned into confidences with softmax. A
+        vector that already is a probability distribution (every value in 0…1, summing to 1
+        within 0.001) is used as is.</li>
+        <li><b>keypoints</b> skeleton: edge index pairs <code>[[0,1],[1,2]]</code>; a flat
+        list <code>[0,1,1,2]</code> is paired up. Anything else is ignored with a warning at
+        deploy and the keypoints are drawn without edges.</li>
     </ul>
     <h3>Output</h3>
     <ul>
