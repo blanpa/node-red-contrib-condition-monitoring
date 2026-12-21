@@ -48,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 📚 Documentation
 
+- `docs/RESEARCH-pdm-cm-followup-2.md`: second follow-up review (December
+  2026) on the ten questions the October review left open.
 - The coverage of the RUL band is stated for the current interval (91 % at a
   nominal 90 % on simulated linear wear, formerly 75–80 %).
   `tools/sim/sim-rul.js` takes the number of seeds as an argument.
