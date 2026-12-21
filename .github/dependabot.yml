@@ -21,6 +21,11 @@ updates:
       # of the 4.x line still come through.
       - dependency-name: "node-red"
         update-types: ["version-update:semver-major"]
+      # fast-check 5 needs Node >= 22.12 and is ESM only, so jest cannot
+      # require() it. Revisit together with node-red when Node 18/20 support
+      # is dropped.
+      - dependency-name: "fast-check"
+        update-types: ["version-update:semver-major"]
 
   # GitHub Actions versions
   - package-ecosystem: "github-actions"
