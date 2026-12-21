@@ -250,7 +250,10 @@
         <dt>payload <span class="property-type">object | array</span></dt>
         <dd>Multi-sensor data as object <code>{sensor1: value, sensor2: value, ...}</code> or array <code>[value1, value2, ...]</code>.
         Object fields that are not numbers or purely numeric strings — text, <code>"123abc"</code>, ISO timestamps —
-        are not sensors: they are skipped and listed in <code>msg.skippedValues</code>.</dd>
+        are not sensors: they are skipped and listed in <code>msg.skippedValues</code>. A <b>numeric</b> timestamp
+        (e.g. <code>ts: 1714560000000</code>) is a number like any other and would become a feature that grows
+        without bound — a permanent alarm. Remove such fields before this node (a change node deleting
+        <code>msg.payload.ts</code>), or send only the sensor values.</dd>
         <dt class="optional">reset <span class="property-type">boolean</span></dt>
         <dd>Set to <code>true</code> to reset the model and retrain</dd>
     </dl>
@@ -306,8 +309,16 @@
         <li>Only samples judged <b>normal</b> join the training window, so a persisting fault is not learned as
         the new normal.</li>
         <li><b>Threshold</b> is sigma-like (3 &asymp; 99.87% confidence). The T&sup2; limit is the matching
-        F-distribution limit for the number of retained components and training samples; the SPE limit is the
-        chi-squared approximation from the discarded eigenvalues.</li>
+        F-distribution limit for the number of retained components and training samples. The SPE limit is the
+        chi-squared approximation from the discarded eigenvalues, calibrated by 5-fold cross-validation on the
+        training window: in-sample residuals understate how far a <i>new</i> sample falls from the model once the
+        sensor count is not small against the window, and the limit is widened by the ratio of held-out to
+        in-sample residual (never narrowed). False alarms on healthy data stay near the nominal rate even with
+        many sensors.</li>
+        <li>A channel that was <b>constant</b> during training (or a training window where every channel was
+        flat) has no variance to model; any departure from its trained value is reported as an SPE anomaly.
+        <code>pca.nComponents</code> is then 0 when nothing varied, and <code>explainedVariance</code> is 1.</li>
+        <li>With <b>Persist State</b> on, a restored window is cut to the current window size.</li>
     </ul>
 
     <h3>Per-device grouping</h3>
