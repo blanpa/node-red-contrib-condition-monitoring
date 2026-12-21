@@ -16,7 +16,7 @@ module.exports = function (RED) {
     const createModelDownloader = require("./ml-inference-download");
 
     // Path validator for sandboxed model loading
-    const { assertPath } = require("./utils/path-validator");
+    const { assertPath, validatePath } = require("./utils/path-validator");
     const { clampInt } = require("./utils/config-validator");
 
     // Model storage directory
@@ -77,6 +77,59 @@ module.exports = function (RED) {
             }
         }
         return assertPath(modelPath, options);
+    }
+
+    /**
+     * Check the weight files a TF.js model.json names before tfjs-node opens
+     * them. Up to 4.22.0 it joins every manifest path to the model's folder
+     * without looking where the result points, so a "../../x" in a model.json
+     * from someone else reads any file the runtime can read.
+     *
+     * A name has to stay inside the model's folder. A shard that is a symlink
+     * may point elsewhere only within the model-path allowlist.
+     *
+     * The loader walks the manifest by `length` and index, so an array-like
+     * object works for it as well: anything but real arrays of strings is
+     * refused instead of skipped.
+     *
+     * @param {string} localPath  model.json, or the directory that holds it
+     * @throws {Error} EPATHFORBIDDEN when a weight file is out of bounds
+     */
+    async function assertTfjsWeightPaths(localPath) {
+        let modelJsonPath = localPath;
+        let manifest;
+        try {
+            if (fs.statSync(localPath).isDirectory()) modelJsonPath = path.join(localPath, "model.json");
+            manifest = JSON.parse(await fs.promises.readFile(modelJsonPath, "utf8")).weightsManifest;
+        } catch (err) {
+            // Missing, a SavedModel directory or not JSON: nothing tfjs-node
+            // could take weight paths from. The loader reports the problem.
+            return;
+        }
+        if (manifest === undefined || manifest === null) return;
+
+        const refuse = function (detail) {
+            const err = new Error("Refusing to load " + modelJsonPath + ": " + detail);
+            err.code = "EPATHFORBIDDEN";
+            return err;
+        };
+        if (!Array.isArray(manifest)) throw refuse("weightsManifest is not an array");
+
+        const modelDir = path.dirname(modelJsonPath);
+        const allowedBases = getModelPathAllowlist().concat(modelDir);
+        for (const group of manifest) {
+            if (!group || !Array.isArray(group.paths)) throw refuse("weightsManifest entry without a paths array");
+            for (const shard of group.paths) {
+                if (typeof shard !== "string") throw refuse("weight path is not a string");
+                const shardPath = path.join(modelDir, shard); // as the loader does
+                if (
+                    !validatePath(shardPath, { allowedBases: [modelDir], followSymlinks: false }).ok ||
+                    !validatePath(shardPath, { allowedBases: allowedBases }).ok
+                ) {
+                    throw refuse("weight file outside the model's folder: " + shard);
+                }
+            }
+        }
     }
 
     // Global Python bridge instance (shared across all ml-inference nodes)
@@ -656,7 +709,7 @@ module.exports = function (RED) {
             // shadowed by an availability check, and which error you get depends
             // on the install. The other four loaders already validate first.
             if (!modelPath.startsWith("http://") && !modelPath.startsWith("https://")) {
-                resolveLocalModelPath(modelPath);
+                await assertTfjsWeightPaths(resolveLocalModelPath(modelPath));
             }
 
             const tensorflow = loadTensorFlowJS();
@@ -679,6 +732,7 @@ module.exports = function (RED) {
                         authToken || "",
                         expectedSha256
                     );
+                    await assertTfjsWeightPaths(localModelJson);
                     actualPath = "file://" + localModelJson;
                 }
 

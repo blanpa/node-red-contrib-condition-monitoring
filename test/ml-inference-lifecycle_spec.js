@@ -14,6 +14,7 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const crypto = require("crypto");
 const http = require("http");
 const EventEmitter = require("events");
 const { spawnSync } = require("child_process");
@@ -39,6 +40,10 @@ const itIf = (cond) => (cond ? it : it.skip);
 const BUNDLED_ONNX = path.join(__dirname, "..", "nodes", "models", "bearing_fault_clf.onnx");
 const FIXTURES = path.join(__dirname, "fixtures");
 const FIXTURE_ONNX = path.join(FIXTURES, "model.onnx");
+// A TF.js manifest that is no array but still works for a loop over length and index.
+const ARRAY_LIKE_TFJS = JSON.stringify({
+    weightsManifest: { length: 1, 0: { paths: ["../../../../secret.bin"], weights: [] } }
+});
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Names, sizes and mtimes of everything under `dir` — to prove a load left it alone. */
@@ -152,6 +157,9 @@ describe("ml-inference lifecycle", () => {
             } else if (registryMode === "pickle") {
                 res.writeHead(200);
                 res.end(Buffer.from([0x80, 0x04, 0x95, 0x10, 0x00, 0x00]));
+            } else if (registryMode === "tfjs-array-like") {
+                res.writeHead(200);
+                res.end(ARRAY_LIKE_TFJS);
             } else {
                 res.writeHead(200);
                 res.end(fs.readFileSync(BUNDLED_ONNX));
@@ -267,6 +275,99 @@ describe("ml-inference lifecycle", () => {
             expect(cacheFiles().some((f) => /\.part$/.test(f))).toBe(false);
             const after = fs.readFileSync(path.join(userDir, "ml-models", "cache", "custom", "m1.onnx"));
             expect(after.equals(before)).toBe(true);
+        });
+    });
+
+    describe("weight files of a local TF.js model", () => {
+        // A stand-in for tfjs-node, so these run without the optional runtime.
+        // `opened` lists what reached the loader: a refused model must not.
+        let opened;
+        let modelDir;
+
+        beforeEach(() => {
+            opened = [];
+            const load = async (url) => {
+                opened.push(url);
+                return { predict() {}, dispose() {} };
+            };
+            jest.doMock("@tensorflow/tfjs-node", () => ({ loadGraphModel: load, loadLayersModel: load }), {
+                virtual: true
+            });
+            modelDir = path.join(userDir, "ml-models", "m");
+            fs.mkdirSync(modelDir, { recursive: true });
+            fs.writeFileSync(path.join(modelDir, "weights.bin"), Buffer.alloc(4));
+            fs.writeFileSync(path.join(userDir, "secret.bin"), Buffer.alloc(4));
+        });
+
+        afterEach(() => {
+            jest.dontMock("@tensorflow/tfjs-node");
+        });
+
+        async function load(weightsManifest, modelPath) {
+            fs.writeFileSync(path.join(modelDir, "model.json"), JSON.stringify({ weightsManifest }));
+            const node = createNode({
+                id: "n1",
+                modelPath: modelPath || modelDir,
+                modelType: "tfjs",
+                warmup: false
+            });
+            await waitFor(() => node.modelLoaded || node.errors.length > 0);
+            return node;
+        }
+
+        it("loads a model whose shards lie in its folder, also in a subfolder", async () => {
+            fs.mkdirSync(path.join(modelDir, "shards"));
+            fs.writeFileSync(path.join(modelDir, "shards", "b.bin"), Buffer.alloc(4));
+            const node = await load([{ paths: ["weights.bin", "shards/b.bin"], weights: [] }]);
+            expect(node.errors).toEqual([]);
+            expect(opened).toHaveLength(1);
+        });
+
+        it.each([
+            ["a parent path", [{ paths: ["../../secret.bin"], weights: [] }]],
+            ["a parent path behind a valid shard", [{ paths: ["weights.bin", "x/../../../secret.bin"], weights: [] }]],
+            ["another model's folder", [{ paths: ["../other/weights.bin"], weights: [] }]],
+            // The loader walks both by length and index, so these work there too.
+            ["an array-like manifest", { length: 1, 0: { paths: ["../../secret.bin"], weights: [] } }],
+            ["array-like paths", [{ paths: { length: 1, 0: "../../secret.bin" }, weights: [] }]]
+        ])("refuses %s", async (_name, manifest) => {
+            for (const modelPath of [modelDir, path.join(modelDir, "model.json")]) {
+                const node = await load(manifest, modelPath);
+                expect(node.modelLoaded).toBeFalsy();
+                expect(node.errors.join(" ")).toMatch(/Refusing to load .*model\.json/);
+            }
+            expect(opened).toEqual([]);
+        });
+
+        it("refuses an array-like manifest in a pinned download, which mirrors no shard", async () => {
+            registryMode = "tfjs-array-like";
+            const node = createNode({
+                id: "n1",
+                modelSource: "url",
+                modelPath: registryUrl() + "/model.json",
+                modelType: "tfjs",
+                modelSha256: crypto.createHash("sha256").update(ARRAY_LIKE_TFJS).digest("hex"),
+                warmup: false
+            });
+            await waitFor(() => node.modelLoaded || node.errors.length > 0);
+            expect(node.errors.join(" ")).toMatch(/weightsManifest is not an array/);
+            expect(opened).toEqual([]);
+        });
+
+        it("follows a symlinked shard only within the allowed model folders", async () => {
+            const store = path.join(userDir, "ml-models", "blobs");
+            fs.mkdirSync(store);
+            fs.writeFileSync(path.join(store, "abc"), Buffer.alloc(4));
+            fs.symlinkSync(path.join(store, "abc"), path.join(modelDir, "inside.bin"));
+            fs.symlinkSync(path.join(userDir, "secret.bin"), path.join(modelDir, "outside.bin"));
+
+            const ok = await load([{ paths: ["inside.bin"], weights: [] }]);
+            expect(ok.errors).toEqual([]);
+            expect(opened).toHaveLength(1);
+
+            const refused = await load([{ paths: ["outside.bin"], weights: [] }]);
+            expect(refused.errors.join(" ")).toMatch(/outside the model's folder: outside\.bin/);
+            expect(opened).toHaveLength(1);
         });
     });
 

@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 🔒 Security
+
+- **`ml-inference`: a TF.js `model.json` can no longer name weight files
+  outside its own folder.** `@tensorflow/tfjs-node` 4.22.0 joins the manifest
+  paths to the model's folder without checking the result (fixed upstream, not
+  released), so a prepared model in an allowed folder could make the runtime
+  read any file as weights. The node now checks every path before the runtime
+  opens the model, for local models and for mirrored downloads, and refuses the
+  model with `EPATHFORBIDDEN`. Symlinked shards still work within the allowed
+  model folders.
+
 ## [0.4.2] - 2026-11-24 - Inference runtimes brought up to date, Docker images fixed
 
 ### 🐛 Fixed
