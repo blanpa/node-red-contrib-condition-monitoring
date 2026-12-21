@@ -10,9 +10,16 @@
  * Vibration-severity zone tables (RMS velocity in mm/s, over the evaluation
  * band of isoEvaluationBand(): 10–1000 Hz, or 2–1000 Hz below 600 r/min).
  *
- * `group*` entries follow ISO 20816-3 (successor of ISO 10816-3; Table A.1 of
- * ISO 10816-3:2009 carried into the 2022 edition) for industrial machines with
- * rated power above 15 kW, rated by machine *group* and *foundation*.
+ * `group*` entries follow ISO 20816-3:2022 (successor of ISO 10816-3; Table A.1
+ * of ISO 10816-3:2009 carried into the 2022 edition) for industrial machines
+ * with rated power above 15 kW, rated by machine *group* and *foundation*.
+ *
+ * `edition` names the edition the numbers were checked against. ISO
+ * 20816-3:2026 lists no change to Groups 1 and 2 in its foreword and adds a
+ * Group 3 for machines up to 15 kW. Its Annex A has not been read, so there is
+ * no group3 entry: do not add one from a secondary source (the "Group 3" found
+ * online is the pump group of ISO 10816-3). See
+ * docs/RESEARCH-pdm-cm-followup-2.md, section 2.
  *
  * `class*` entries are the older ISO 10816-1 / ISO 2372 classes I–IV. They are
  * kept so existing flows keep evaluating exactly as before; new flows should use
@@ -24,6 +31,7 @@ const ISO_SEVERITY_TABLES = Object.freeze({
         bc: 4.5,
         cd: 7.1,
         standard: "ISO 20816-3",
+        edition: "2022",
         label: "Group 1: large machines 300 kW – 50 MW, rigid foundation"
     }),
     group1_flexible: Object.freeze({
@@ -31,6 +39,7 @@ const ISO_SEVERITY_TABLES = Object.freeze({
         bc: 7.1,
         cd: 11.0,
         standard: "ISO 20816-3",
+        edition: "2022",
         label: "Group 1: large machines 300 kW – 50 MW, flexible foundation"
     }),
     group2_rigid: Object.freeze({
@@ -38,6 +47,7 @@ const ISO_SEVERITY_TABLES = Object.freeze({
         bc: 2.8,
         cd: 4.5,
         standard: "ISO 20816-3",
+        edition: "2022",
         label: "Group 2: medium machines 15 – 300 kW, rigid foundation"
     }),
     group2_flexible: Object.freeze({
@@ -45,6 +55,7 @@ const ISO_SEVERITY_TABLES = Object.freeze({
         bc: 4.5,
         cd: 7.1,
         standard: "ISO 20816-3",
+        edition: "2022",
         label: "Group 2: medium machines 15 – 300 kW, flexible foundation"
     }),
     class1: Object.freeze({
@@ -52,6 +63,7 @@ const ISO_SEVERITY_TABLES = Object.freeze({
         bc: 1.8,
         cd: 4.5,
         standard: "ISO 10816-1 (legacy)",
+        edition: "1995",
         label: "Class I: small machines up to 15 kW"
     }),
     class2: Object.freeze({
@@ -59,6 +71,7 @@ const ISO_SEVERITY_TABLES = Object.freeze({
         bc: 2.8,
         cd: 7.1,
         standard: "ISO 10816-1 (legacy)",
+        edition: "1995",
         label: "Class II: medium machines 15 – 75 kW"
     }),
     class3: Object.freeze({
@@ -66,6 +79,7 @@ const ISO_SEVERITY_TABLES = Object.freeze({
         bc: 4.5,
         cd: 11.2,
         standard: "ISO 10816-1 (legacy)",
+        edition: "1995",
         label: "Class III: large machines on rigid foundations"
     }),
     class4: Object.freeze({
@@ -73,6 +87,7 @@ const ISO_SEVERITY_TABLES = Object.freeze({
         bc: 7.1,
         cd: 18.0,
         standard: "ISO 10816-1 (legacy)",
+        edition: "1995",
         label: "Class IV: large machines on flexible foundations"
     })
 });
@@ -156,6 +171,7 @@ function evaluateVibrationSeverity(rmsVelocity, machineClass, inputUnit) {
             rmsVelocity: rmsVelocity,
             machineClass: key,
             standard: table.standard,
+            edition: table.edition,
             limits: null,
             zoneProgress: 0,
             isAlarm: false,
@@ -205,6 +221,7 @@ function evaluateVibrationSeverity(rmsVelocity, machineClass, inputUnit) {
         rmsVelocity: rmsVelocity,
         machineClass: key,
         standard: table.standard,
+        edition: table.edition,
         limits: limits,
         zoneProgress: Math.min(100, Math.max(0, zoneProgress)),
         isAlarm: zone === "D",

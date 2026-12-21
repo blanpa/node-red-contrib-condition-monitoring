@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model with `EPATHFORBIDDEN`. Symlinked shards still work within the allowed
   model folders.
 
+### ✨ Added
+
+- **`signal-analyzer`: `payload.iso20816.edition`** names the edition the zone
+  limits come from (`"2022"` for the ISO 20816-3 groups, `"1995"` for the legacy
+  classes); `standard` is unchanged. The editor says that the Group 3 limits of
+  ISO 20816-3:2026 (machines up to 15 kW) are not included.
+
 ## [0.4.2] - 2026-11-24 - Inference runtimes brought up to date, Docker images fixed
 
 ### 🐛 Fixed

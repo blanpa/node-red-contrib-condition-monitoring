@@ -217,7 +217,7 @@
                     <div class="cm-config-item">
                         <label><i class="fa fa-industry"></i> ISO 20816-3 Machine Group</label>
                         <select id="node-input-iso10816Class">
-                            <optgroup label="ISO 20816-3 (industrial machines > 15 kW)">
+                            <optgroup label="ISO 20816-3:2022 (industrial machines > 15 kW)">
                                 <option value="group1_rigid">Group 1: large machines 300 kW – 50 MW, rigid foundation</option>
                                 <option value="group1_flexible">Group 1: large machines 300 kW – 50 MW, flexible foundation</option>
                                 <option value="group2_rigid" selected>Group 2: medium machines 15 – 300 kW, rigid foundation</option>
@@ -230,7 +230,7 @@
                                 <option value="class4">Class IV: large machines, flexible foundation</option>
                             </optgroup>
                         </select>
-                        <div class="cm-help-text">Zone table for the vibration severity rating. Rigid: foundation natural frequency above the main excitation; flexible: below.</div>
+                        <div class="cm-help-text">Zone table for the vibration severity rating. Rigid: foundation natural frequency above the main excitation; flexible: below. Machines up to 15 kW: only the legacy Class I is available; the Group 3 limits of ISO 20816-3:2026 are not included.</div>
                     </div>
                     <div class="cm-config-item">
                         <label><i class="fa fa-bolt"></i> Crest Factor Threshold (default: 6)</label>
@@ -659,6 +659,7 @@ pump-03/vibration --+     groupBy: "topic"</pre>
   "rmsVelocity": 2.5,
   "machineClass": "group2_rigid",
   "standard": "ISO 20816-3",
+  "edition": "2022",
   "limits": { "ab": 1.4, "bc": 2.8, "cd": 4.5 },
   "zoneProgress": 45,
   "conversion": "none"|"scale"|"spectral-integration"|"single-frequency",
@@ -691,7 +692,7 @@ pump-03/vibration --+     groupBy: "topic"</pre>
         <tr><td>Raw/Dimensionless</td><td>Rating disabled</td></tr>
     </table>
     
-    <h3>ISO 20816-3 Zone Limits (mm/s RMS)</h3>
+    <h3>ISO 20816-3:2022 Zone Limits (mm/s RMS)</h3>
     <table>
         <tr><th>Machine group</th><th>Foundation</th><th>A/B</th><th>B/C</th><th>C/D</th></tr>
         <tr><td>Group 1: 300 kW – 50 MW</td><td>rigid</td><td>2.3</td><td>4.5</td><td>7.1</td></tr>
@@ -699,7 +700,7 @@ pump-03/vibration --+     groupBy: "topic"</pre>
         <tr><td>Group 2: 15 – 300 kW</td><td>rigid</td><td>1.4</td><td>2.8</td><td>4.5</td></tr>
         <tr><td>Group 2: 15 – 300 kW</td><td>flexible</td><td>2.3</td><td>4.5</td><td>7.1</td></tr>
     </table>
-    <p>The legacy ISO 10816-1 / ISO 2372 classes I–IV (0.71/1.8/4.5 · 1.12/2.8/7.1 · 1.8/4.5/11.2 · 2.8/7.1/18.0) remain selectable for existing flows.</p>
+    <p>The legacy ISO 10816-1 / ISO 2372 classes I–IV (0.71/1.8/4.5 · 1.12/2.8/7.1 · 1.8/4.5/11.2 · 2.8/7.1/18.0) remain selectable for existing flows. ISO 20816-3:2026 adds a Group 3 for machines up to 15 kW; its limits are not included here, so such machines can only be rated by the legacy Class I.</p>
     
     <h3>Peak Detection Output</h3>
     <dl>

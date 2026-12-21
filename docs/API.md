@@ -613,6 +613,7 @@ msg = {
       machineClass: "group2_rigid", // group1_rigid | group1_flexible | group2_rigid | group2_flexible
                                     // | class1..class4 (legacy ISO 10816-1)
       standard: "ISO 20816-3",   // or "ISO 10816-1 (legacy)"
+      edition: "2022",           // edition the limits were taken from; "1995" for the legacy classes
       limits: { ab: 1.4, bc: 2.8, cd: 4.5 },    // mm/s zone boundaries
       zoneProgress: 11.8,        // % through the current zone
       conversion: "spectral-integration", // none | scale | spectral-integration | single-frequency

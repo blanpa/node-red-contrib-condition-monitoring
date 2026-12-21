@@ -13,6 +13,14 @@ describe("utils/vibration", function () {
             expect(t.class4).toMatchObject({ ab: 2.8, bc: 7.1, cd: 18.0, standard: "ISO 10816-1 (legacy)" });
         });
 
+        it("names the edition the limits come from, also when the rating is disabled", function () {
+            const rate = vibration.evaluateVibrationSeverity;
+            // `standard` stays without a year: flows compare against it
+            expect(rate(1, "group2_rigid", "mm_s")).toMatchObject({ standard: "ISO 20816-3", edition: "2022" });
+            expect(rate(1, "group2_rigid", "raw")).toMatchObject({ isValid: false, edition: "2022" });
+            expect(rate(1, "class1", "mm_s")).toMatchObject({ standard: "ISO 10816-1 (legacy)", edition: "1995" });
+        });
+
         it("rates zones against the selected table", function () {
             expect(vibration.evaluateVibrationSeverity(1.0, "group2_rigid", "mm_s").zone).toBe("A");
             expect(vibration.evaluateVibrationSeverity(2.0, "group2_rigid", "mm_s").zone).toBe("B");
