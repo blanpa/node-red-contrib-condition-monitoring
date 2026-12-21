@@ -19,6 +19,19 @@ const DEFAULT_CRASH_BACKOFF_MS = 30000;
 const DEFAULT_MAX_CRASH_RESTARTS = 5;
 const DEFAULT_CRASH_WINDOW_MS = 10 * 60 * 1000;
 const DEFAULT_MAX_PENDING_REQUESTS = 64;
+// How long stop() waits for the sidecar to answer "shutdown" and exit by
+// itself before it signals it (SIGTERM, then SIGKILL after KILL_GRACE_MS).
+const DEFAULT_SHUTDOWN_GRACE_MS = 3000;
+const KILL_GRACE_MS = 2000;
+// A spawned interpreter that is still running after this long is accepted as
+// started (see _tryStart).
+const SPAWN_SETTLE_MS = 100;
+
+/** True once a child process has exited (by itself or by a signal). */
+function hasExited(proc) {
+    const isSet = (v) => v !== null && v !== undefined;
+    return isSet(proc.exitCode) || isSet(proc.signalCode);
+}
 
 /**
  * Record of the crashes of one logical bridge. It lives outside the instance
@@ -39,6 +52,17 @@ class PythonBridgeManager extends EventEmitter {
         this.bridgeScript = options.bridgeScript || path.join(__dirname, "python", "python_bridge.py");
         this.startupTimeout = options.startupTimeout || 30000;
         this.requestTimeout = options.requestTimeout || 60000;
+        // How long a spawned interpreter must stay up to count as started
+        // (unless it signals ready first), and how long stop() waits for the
+        // sidecar to exit by itself before it signals it.
+        this.spawnSettleMs =
+            typeof options.spawnSettleMs === "number" && options.spawnSettleMs >= 0
+                ? options.spawnSettleMs
+                : SPAWN_SETTLE_MS;
+        this.shutdownGraceMs =
+            typeof options.shutdownGraceMs === "number" && options.shutdownGraceMs >= 0
+                ? options.shutdownGraceMs
+                : DEFAULT_SHUTDOWN_GRACE_MS;
 
         // Backpressure: the Python loop is single-threaded and cannot cancel a
         // request Node has already given up on, so every timed-out request is
@@ -235,6 +259,27 @@ class PythonBridgeManager extends EventEmitter {
             });
             this.process = proc;
 
+            // Each candidate attempt settles exactly once: the spawn error
+            // advances to the next candidate; the ready line, or the child
+            // still running after the settle window, accepts this one; an
+            // early exit fails the start. Without the guard, a late event
+            // could invoke the callback a second time with a stale
+            // pythonPath — or start the next candidate behind the owner's back.
+            let settled = false;
+            let settleTimer = null;
+            const onReady = () => {
+                if (this.process !== proc) return;
+                if (settle()) callback(null, pythonPath);
+            };
+            const settle = () => {
+                if (settled) return false;
+                settled = true;
+                clearTimeout(settleTimer);
+                this.removeListener("ready", onReady);
+                return true;
+            };
+            this.on("ready", onReady);
+
             // Writes to a dying child fail asynchronously with EPIPE on the
             // stdin stream. Without a listener that is an unhandled 'error'
             // event, i.e. a crash of the whole Node-RED process.
@@ -263,9 +308,18 @@ class PythonBridgeManager extends EventEmitter {
 
             // Handle process exit
             proc.on("exit", (code, signal) => {
+                // A child that dies inside the settle window ends this start
+                // attempt here — the settle timer must not go on to spawn the
+                // next candidate for a bridge whose owner has already been
+                // told it exited (and dropped it): that child was an orphan.
+                const diedWhileSettling = settle();
+
                 // stop() already detached this child (or a newer one took
                 // its place): nothing of the current state belongs to it.
-                if (this.process !== proc) return;
+                if (this.process !== proc) {
+                    if (diedWhileSettling) callback(new Error("Python bridge was stopped during startup"));
+                    return;
+                }
 
                 // A death after ready is a crash and arms the restart
                 // backoff. A death before ready is a start() failure, which
@@ -285,34 +339,38 @@ class PythonBridgeManager extends EventEmitter {
                 if (!this.isShuttingDown) {
                     this.emit("exit", { code, signal });
                 }
-            });
 
-            // Each candidate attempt settles exactly once: either the spawn
-            // error advances to the next candidate, or the settle timer
-            // accepts this one. Without the guard, a late error event could
-            // invoke the callback a second time with a stale pythonPath.
-            let settled = false;
+                if (diedWhileSettling) {
+                    callback(
+                        new Error(
+                            "Python bridge exited during startup (code " +
+                                code +
+                                (signal ? ", signal " + signal : "") +
+                                ")"
+                        )
+                    );
+                }
+            });
 
             proc.on("error", () => {
                 // Process failed to start, try next python candidate
                 if (this.process === proc) this.process = null;
-                if (settled) return;
-                settled = true;
-                clearTimeout(settleTimer);
+                if (!settle()) return;
                 this._tryStart(pythonCandidates, index + 1, callback);
             });
 
             // If we get here without error, the process started
             // Wait a moment to ensure it's running
-            const settleTimer = setTimeout(() => {
-                if (settled) return;
-                settled = true;
+            settleTimer = setTimeout(() => {
+                if (!settle()) return;
                 if (this.process === proc && !proc.killed) {
                     callback(null, pythonPath);
                 } else {
-                    this._tryStart(pythonCandidates, index + 1, callback);
+                    // Detached (stop()) while settling: there is no owner
+                    // left to start another candidate for.
+                    callback(new Error("Python bridge was stopped during startup"));
                 }
-            }, 100);
+            }, this.spawnSettleMs);
         } catch (err) {
             this._tryStart(pythonCandidates, index + 1, callback);
         }
@@ -476,31 +534,48 @@ class PythonBridgeManager extends EventEmitter {
         // not a crash: the next start is a fresh series.
         this.resetCrashLedger();
 
-        try {
-            await this.sendCommand("shutdown");
-        } catch (err) {
-            // Ignore errors during shutdown
-        }
+        // Ask the sidecar to exit by itself, but don't wait for that longer
+        // than the shutdown grace: one stuck in a long native call answers
+        // neither "shutdown" nor (Python-level handler) SIGTERM, and waiting
+        // the full requestTimeout (60 s) held up every deploy.
+        const proc = this.process;
+        const exited = new Promise((resolve) => {
+            if (hasExited(proc)) resolve();
+            else if (typeof proc.once === "function") proc.once("exit", () => resolve());
+        });
+        const timers = [];
+        const delay = (ms) =>
+            new Promise((resolve) => {
+                const t = setTimeout(resolve, ms);
+                timers.push(t);
+            });
+        const reply = this.isReady ? this.sendCommand("shutdown").catch(() => {}) : Promise.resolve();
+        await Promise.race([
+            exited,
+            // The sidecar exits right after its reply; give it a moment for that.
+            reply.then(() => Promise.race([exited, delay(500)])),
+            delay(this.shutdownGraceMs)
+        ]);
+        timers.forEach(clearTimeout);
 
-        // Give it a moment to shutdown gracefully
-        await new Promise((resolve) => setTimeout(resolve, 500));
-
-        if (this.process) {
-            // Capture the reference: this.process is nulled below, so the
-            // force-kill fallback must not depend on it.
-            const proc = this.process;
+        if (!hasExited(proc)) {
             try {
                 proc.kill("SIGTERM");
             } catch (e) {
                 // Process may already be gone
             }
 
-            // Force kill after 2 seconds if SIGTERM didn't end it
+            // Force kill if SIGTERM didn't end it. `proc.killed` is no test
+            // for that: it turns true as soon as SIGTERM has been *sent*.
             const killTimer = setTimeout(() => {
-                if (proc.exitCode === null && !proc.killed) {
-                    proc.kill("SIGKILL");
+                if (!hasExited(proc)) {
+                    try {
+                        proc.kill("SIGKILL");
+                    } catch (e) {
+                        // Process may already be gone
+                    }
                 }
-            }, 2000);
+            }, KILL_GRACE_MS);
             if (killTimer.unref) killTimer.unref();
         }
 
