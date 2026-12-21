@@ -757,8 +757,9 @@ msg = {
     confidence: 0.93,         // R² of the fitted trend, 0 … 1
     confidenceLevel: 0.95,    // the level the interval was computed for (0.5 … 0.9999)
                               // interval = delta method on the trend-line crossing time (slope and
-                              // level uncertainty); calibration on a noisy linear model gives roughly
-                              // 75–80 % coverage for a 90 % band — indicative, not a guarantee
+                              // level uncertainty and their covariance). Simulated linear wear with
+                              // white noise: a 90 % band covers 91 %. Holds only while the present
+                              // trend continues; expect less on real wear — not a guarantee
     status: "warning",        // "healthy", "warning", "critical", "failed", "stable"
     model: "linear",          // the model actually used: "linear", "exponential", "weibull"
     direction: "rising"       // "rising" | "falling"
