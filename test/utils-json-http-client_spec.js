@@ -178,6 +178,49 @@ describe("utils/json-http-client", () => {
         expect(isTimeoutError(err)).toBe(false);
     });
 
+    // A server that dies after the headers and part of the body never emits
+    // "end": the promise used to stay pending forever (and with it the node,
+    // stuck on "inferencing..." without done()).
+    it("rejects once, as a connection error, when the server dies mid-response", async () => {
+        handler = (req, res) => {
+            res.writeHead(200, { "Content-Type": "application/json", "Content-Length": 1000 });
+            res.write('{"status": "heal');
+            setTimeout(() => res.socket.destroy(), 20);
+        };
+        const settled = [];
+        const err = await call({ timeoutMs: 5000, onSettled: (ms, ok) => settled.push(ok) }).catch((e) => e);
+        expect(err).toBeInstanceOf(Error);
+        expect(err.message).toMatch(/closed before the response was complete/);
+        expect(err.code).toBe("ECONNRESET");
+        expect(err.statusCode).toBeUndefined();
+        expect(isConnectionError(err)).toBe(true);
+        expect(retryPolicy()(err)).toBe(false);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(settled).toEqual([false]);
+    });
+
+    it("retries a request whose response was cut off and returns the next complete one", async () => {
+        let n = 0;
+        handler = (req, res) => {
+            n++;
+            if (n === 1) {
+                res.writeHead(200, { "Content-Type": "application/json", "Content-Length": 1000 });
+                res.write('{"ok"');
+                setTimeout(() => res.socket.destroy(), 20);
+                return;
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: n }));
+        };
+        const result = await withRetry(() => call({ timeoutMs: 5000 }), {
+            retryAttempts: 3,
+            retryDelay: 1,
+            isFinal: retryPolicy()
+        });
+        expect(result).toEqual({ ok: 2 });
+        expect(n).toBe(2);
+    });
+
     describe("retryPolicy", () => {
         const refused = Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
         const timeout = Object.assign(new Error("Request timeout"), { code: "EREQUESTTIMEOUT" });

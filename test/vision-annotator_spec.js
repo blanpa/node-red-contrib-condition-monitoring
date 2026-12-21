@@ -32,6 +32,72 @@ function run(config, msg, check, done) {
     });
 }
 
+// A valid 3x3 Adam7-interlaced RGB PNG (see image-preprocess_spec).
+const INTERLACED_3X3 = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAIAAAGuTRJ+AAAAJUlEQVR4nGP4zwAC/xm4ROQaGhpALIYTKUYM//8zMPz//5/hPwCcBwwSrXBXLwAAAABJRU5ErkJggg==",
+    "base64"
+);
+
+function crc32(buf) {
+    let crc = 0xffffffff;
+    for (let n = 0; n < buf.length; n++) {
+        let c = (crc ^ buf[n]) & 0xff;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        crc = (crc >>> 8) ^ c;
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+}
+
+// An interlaced 8x8 RGBA PNG with valid CRCs whose IDAT inflates to `bytes`
+// (the header implies 271): a decompression bomb.
+function interlacedBomb(bytes) {
+    const chunk = (type, data) => {
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(data.length);
+        const td = Buffer.concat([Buffer.from(type, "latin1"), data]);
+        const crc = Buffer.alloc(4);
+        crc.writeUInt32BE(crc32(td));
+        return Buffer.concat([len, td, crc]);
+    };
+    return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        chunk("IHDR", Buffer.from([0, 0, 0, 8, 0, 0, 0, 8, 8, 6, 0, 0, 1])),
+        chunk("IDAT", require("zlib").deflateSync(Buffer.alloc(bytes))),
+        chunk("IEND", Buffer.alloc(0))
+    ]);
+}
+
+// Load one node, feed it `msgs` and collect what it sends, warns and errors.
+function collect(config, msgs, done, check) {
+    const flow = [
+        Object.assign({ id: "n1", type: "vision-annotator", wires: [["n2"]] }, config),
+        { id: "n2", type: "helper" }
+    ];
+    // Warnings issued from the constructor go through the runtime log.
+    helper.load(vaNode, flow, function () {
+        const n1 = helper.getNode("n1"),
+            n2 = helper.getNode("n2");
+        const out = { sent: [], warnings: [], errors: [] };
+        out.startupWarnings = helper
+            .log()
+            .args.map((a) => a[0])
+            .filter((e) => e && e.id === "n1" && e.level === 30)
+            .map((e) => String(e.msg));
+        n1.warn = (w) => out.warnings.push(String(w));
+        n1.error = (e) => out.errors.push(String((e && e.message) || e));
+        n2.on("input", (m) => out.sent.push(m));
+        msgs.forEach((m) => n1.receive(m));
+        setTimeout(() => {
+            try {
+                check(out);
+                done();
+            } catch (e) {
+                done(e);
+            }
+        }, 50);
+    });
+}
+
 describe("vision-annotator Node", function () {
     beforeEach(function (done) {
         helper.startServer(done);
@@ -70,13 +136,17 @@ describe("vision-annotator Node", function () {
     });
 
     it("classification applies softmax to logits", function (done) {
+        // Raw logits (negative values, not summing to 1), as the bundled ONNX
+        // classifiers output them. (The old input [0.1, 0.7, 0.15, 0.05] is a
+        // probability vector, which is now used as is — see below.)
         run(
             { mode: "classification", canvasWidth: 80, canvasHeight: 30 },
-            { prediction: [0.1, 0.7, 0.15, 0.05], mlInference: { outputShape: [1, 4] } },
+            { prediction: [-1.2, 2.3, 0.4, -0.3], mlInference: { outputShape: [1, 4] } },
             function (m) {
                 expect(m.annotations.mode).toBe("classification");
                 expect(m.annotations.topClass).toBe(1);
-                expect(m.annotations.topScore).toBeCloseTo(0.3777, 3); // softmax of the logits
+                expect(m.annotations.topScore).toBeCloseTo(0.7974, 3); // softmax of the logits
+                expect(m.annotations.topK[1].score).toBeCloseTo(0.1193, 3);
             },
             done
         );
@@ -360,5 +430,152 @@ describe("vision-annotator hardening", function () {
         } finally {
             jest.useRealTimers();
         }
+    });
+});
+
+describe("vision-annotator review fixes", function () {
+    beforeEach(function (done) {
+        helper.startServer(done);
+    });
+    afterEach(function (done) {
+        helper.unload().then(function () {
+            helper.stopServer(done);
+        });
+    });
+
+    it("classification keeps a probability vector as is instead of softmaxing it again", function (done) {
+        collect({ mode: "classification" }, [{ prediction: [0.9, 0.05, 0.05] }], done, (out) => {
+            expect(out.errors).toEqual([]);
+            expect(out.sent[0].annotations.topClass).toBe(0);
+            expect(out.sent[0].annotations.topScore).toBe(0.9);
+        });
+    });
+
+    it("classification over 1000 probabilities reports the real top score, not ~0 %", function (done) {
+        const probs = new Array(1000).fill(0.1 / 999);
+        probs[7] = 0.9;
+        collect({ mode: "classification" }, [{ prediction: probs }], done, (out) => {
+            expect(out.sent[0].annotations.topClass).toBe(7);
+            expect(out.sent[0].annotations.topScore).toBeCloseTo(0.9, 4);
+        });
+    });
+
+    it("classification still softmaxes values in [0,1] that do not sum to 1 (logits)", function (done) {
+        collect({ mode: "classification" }, [{ prediction: [0.9, 0.5, 0.5] }], done, (out) => {
+            // softmax([0.9, 0.5, 0.5]) = 0.4272 / 0.2864 / 0.2864
+            expect(out.sent[0].annotations.topScore).toBeCloseTo(0.4272, 3);
+        });
+    });
+
+    it("keypoints accept a flat skeleton list by pairing it up", function (done) {
+        collect(
+            { mode: "keypoints", skeleton: "[0,1,1,2]" },
+            [{ prediction: [10, 10, 1, 20, 20, 1, 30, 30, 1] }],
+            done,
+            (out) => {
+                expect(out.errors).toEqual([]);
+                expect(out.sent).toHaveLength(1);
+                expect(out.sent[0].annotations.visibleCount).toBe(3);
+                expect(helper.getNode("n1").skeleton).toEqual([
+                    [0, 1],
+                    [1, 2]
+                ]);
+            }
+        );
+    });
+
+    it("keypoints with an invalid skeleton warn once at startup and draw without edges", function (done) {
+        collect(
+            { mode: "keypoints", skeleton: "[[0,1],[2]]" },
+            [{ prediction: [10, 10, 1, 20, 20, 1, 30, 30, 1] }, { prediction: [10, 10, 1, 20, 20, 1, 30, 30, 1] }],
+            done,
+            (out) => {
+                expect(out.errors).toEqual([]);
+                expect(out.sent).toHaveLength(2);
+                expect(helper.getNode("n1").skeleton).toEqual([]);
+                expect(out.startupWarnings).toEqual([expect.stringMatching(/skeleton ignored .*\[2\]/)]);
+                expect(out.warnings).toEqual([]);
+            }
+        );
+    });
+
+    it("segmentation [1,1,H,W] sigmoid mask: values above 0.5 are class 1", function (done) {
+        collect(
+            { mode: "segmentation", canvasWidth: 4, canvasHeight: 4 },
+            [{ prediction: [0.9, 0.2, 0.7, 0.1], mlInference: { outputShape: [1, 1, 2, 2] } }],
+            done,
+            (out) => {
+                expect(out.errors).toEqual([]);
+                expect(out.sent[0].annotations.classesPresent).toEqual([1]);
+                expect(out.sent[0].annotations.maskClassCounts["1"]).toBe(2);
+            }
+        );
+    });
+
+    it("segmentation [1,1,H,W] logits: values above 0 are class 1", function (done) {
+        collect(
+            { mode: "segmentation", canvasWidth: 4, canvasHeight: 4 },
+            [{ prediction: [2.5, -3, 0.2, -0.1], mlInference: { outputShape: [1, 1, 2, 2] } }],
+            done,
+            (out) => {
+                expect(out.sent[0].annotations.maskClassCounts["1"]).toBe(2);
+            }
+        );
+    });
+
+    it("draws on a legitimate interlaced PNG", function (done) {
+        collect({ mode: "classification" }, [{ prediction: [2, 1], image: INTERLACED_3X3 }], done, (out) => {
+            expect(out.errors).toEqual([]);
+            expect(out.warnings).toEqual([]);
+            expect([out.sent[0].annotations.width, out.sent[0].annotations.height]).toEqual([3, 3]);
+        });
+    });
+
+    it("refuses an interlaced PNG whose data inflates far past its 8x8 header", function (done) {
+        // Built first: the 32 MB it is deflated from must not count as the node's
+        const bomb = interlacedBomb(32 * 1024 * 1024);
+        const before = process.memoryUsage().arrayBuffers;
+        collect({ mode: "classification" }, [{ prediction: [2, 1], image: bomb }], done, (out) => {
+            expect(out.sent).toHaveLength(0);
+            expect(out.errors).toEqual([
+                expect.stringMatching(/inflates to more than the 271 bytes a 8x8 image holds/)
+            ]);
+            expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(16 * 1024 * 1024);
+        });
+    });
+
+    it("warns (once) when the background image cannot be decoded instead of a silent blank canvas", function (done) {
+        // A valid header with corrupt image data: the size guard passes it,
+        // pngjs fails to decode it.
+        const broken = Buffer.from(INTERLACED_3X3);
+        broken.writeUInt32BE(0, 33); // IDAT length 0 -> no image data
+        collect(
+            { mode: "classification", canvasWidth: 20, canvasHeight: 10 },
+            [
+                { prediction: [2, 1], image: broken },
+                { prediction: [2, 1], image: broken }
+            ],
+            done,
+            (out) => {
+                expect(out.errors).toEqual([]);
+                expect(out.sent).toHaveLength(2);
+                expect([out.sent[0].annotations.width, out.sent[0].annotations.height]).toEqual([20, 10]);
+                expect(out.warnings).toEqual([
+                    expect.stringMatching(/background image \(msg\.image\) could not be decoded/)
+                ]);
+            }
+        );
+    });
+
+    it("warns when the background image is not a Buffer (e.g. a base64 string)", function (done) {
+        collect(
+            { mode: "classification", canvasWidth: 20, canvasHeight: 10 },
+            [{ prediction: [2, 1], image: INTERLACED_3X3.toString("base64") }],
+            done,
+            (out) => {
+                expect(out.sent).toHaveLength(1);
+                expect(out.warnings).toEqual([expect.stringMatching(/is a string, expected a PNG Buffer/)]);
+            }
+        );
     });
 });

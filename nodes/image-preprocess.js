@@ -208,13 +208,17 @@ module.exports = function (RED) {
                     }
                     return rgba[px + order[c]];
                 };
+                // mean/std are per colour (R, G, B), so they follow the source
+                // channel, not the tensor position: with "bgr" tensor channel 0
+                // holds blue and gets the blue mean/std. Grayscale uses index 0.
+                const statIndex = (c) => (node.grayscale ? 0 : order[c]);
 
                 if (node.layout === "nhwc") {
                     let k = 0;
                     for (let y = 0; y < H; y++)
                         for (let x = 0; x < W; x++) {
                             const px = (y * W + x) * 4;
-                            for (let c = 0; c < C; c++) tensor[k++] = norm(channelValue(px, c), c);
+                            for (let c = 0; c < C; c++) tensor[k++] = norm(channelValue(px, c), statIndex(c));
                         }
                 } else {
                     let k = 0;
@@ -222,7 +226,7 @@ module.exports = function (RED) {
                         for (let y = 0; y < H; y++)
                             for (let x = 0; x < W; x++) {
                                 const px = (y * W + x) * 4;
-                                tensor[k++] = norm(channelValue(px, c), c);
+                                tensor[k++] = norm(channelValue(px, c), statIndex(c));
                             }
                 }
 

@@ -195,13 +195,15 @@
         <div class="cm-section-content">
             <div class="cm-grid-2">
                 <div class="cm-config-item">
-                    <label for="node-input-assetType"><i class="fa fa-industry"></i> Asset type</label>
+                    <label for="node-input-assetType"><i class="fa fa-industry"></i> Asset label</label>
                     <select id="node-input-assetType">
                         <option value="pump">Centrifugal pump</option>
                         <option value="motor">Electric motor</option>
                         <option value="fan">Fan</option>
                         <option value="gearbox">Gearbox</option>
                     </select>
+                    <div class="cm-help-text">Names the asset in <code>msg.payload.asset</code> and the default topic.
+                        It does not change the simulation: every asset type gets the same sensors (incl. pressure) and fault model.</div>
                 </div>
                 <div class="cm-config-item">
                     <label for="node-input-rpm"><i class="fa fa-refresh"></i> Speed (RPM)</label>
@@ -425,6 +427,10 @@
 
     <h3>Model</h3>
     <ul>
+        <li>One generic rotating-machine model for every <i>Asset label</i>: pump, motor, fan and gearbox
+            produce the same sensors (vibration, temperature, current, pressure) and the same fault signatures.
+            The label only sets <code>payload.asset</code> and the default <code>msg.topic</code>; shape the
+            machine with speed, load, degradation and the fault settings.</li>
         <li>Health decreases by degradation rate × load factor × (1 + Σ fault severity).</li>
         <li>Vibration, temperature, current and pressure are derived from health, load and faults.</li>
         <li>Fault harmonics are computed relative to the shaft frequency f_r = RPM ÷ 60.</li>

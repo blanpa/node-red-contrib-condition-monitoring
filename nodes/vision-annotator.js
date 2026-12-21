@@ -371,18 +371,97 @@ module.exports = function (RED) {
         }
         return { area: Math.abs(area) / 2, perimeter: per, bbox: [minx, miny, maxx, maxy] };
     }
-    function baseCanvas(msg, imageProperty, w, h) {
+    // Skeleton edges as [[a, b], ...] keypoint index pairs. A flat
+    // even-length list [a, b, c, d] is paired up ([[a, b], [c, d]]). Anything
+    // else — invalid JSON, an odd-length or mixed list, negative or
+    // non-integer indices — is refused with one warning at startup and the
+    // keypoints are drawn without a skeleton, rather than every frame failing.
+    function parseSkeleton(raw, warn) {
+        if (raw === undefined || raw === null || String(raw).trim() === "") return [];
+        const refuse = (why) => {
+            warn("skeleton ignored (" + why + "); expected index pairs such as [[0,1],[1,2]]");
+            return [];
+        };
+        let parsed;
+        try {
+            parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+        } catch (e) {
+            return refuse("not valid JSON");
+        }
+        if (!Array.isArray(parsed)) return refuse("not an array");
+        const isIndex = (v) => Number.isInteger(v) && v >= 0;
+        if (parsed.length && parsed.every(isIndex)) {
+            if (parsed.length % 2 !== 0) return refuse("a flat list needs an even number of indices");
+            const pairs = [];
+            for (let i = 0; i < parsed.length; i += 2) pairs.push([parsed[i], parsed[i + 1]]);
+            return pairs;
+        }
+        for (const edge of parsed) {
+            if (!Array.isArray(edge) || edge.length !== 2 || !edge.every(isIndex)) {
+                return refuse("every edge must be a pair of non-negative integer indices, got " + JSON.stringify(edge));
+            }
+        }
+        return parsed;
+    }
+
+    // True when `v` already is a probability distribution: every value
+    // finite and in [0, 1], summing to 1 within a float32-rounding tolerance.
+    const PROB_SUM_TOLERANCE = 1e-3;
+    function isProbabilityVector(v) {
+        if (!v.length) return false;
+        let sum = 0;
+        for (const x of v) {
+            if (!(x >= 0 && x <= 1)) return false;
+            sum += x;
+        }
+        return Math.abs(sum - 1) <= PROB_SUM_TOLERANCE;
+    }
+    function softmax(v) {
+        let mx = -Infinity;
+        for (const x of v) if (x > mx) mx = x;
+        let sum = 0;
+        const out = v.map((x) => {
+            const e = Math.exp(x - mx);
+            sum += e;
+            return e;
+        });
+        for (let i = 0; i < out.length; i++) out[i] /= sum || 1;
+        return out;
+    }
+
+    // `warn(text)` is told when a background image is present but is not a
+    // Buffer or cannot be decoded; the frame is then drawn on the blank
+    // canvas. `warn(null)` reports a successfully decoded image.
+    function baseCanvas(msg, imageProperty, w, h, warn) {
         const buf = getProp(msg, imageProperty);
+        if (warn && buf !== undefined && buf !== null && buf !== "" && !Buffer.isBuffer(buf)) {
+            warn(
+                "background image (msg." +
+                    imageProperty +
+                    ") is a " +
+                    (Array.isArray(buf) ? "array" : typeof buf) +
+                    ", expected a PNG Buffer; drawing on a blank canvas"
+            );
+        }
         if (PNG && buf && Buffer.isBuffer(buf)) {
-            // An oversized header is an error for the whole frame, not a
-            // silent fall-back to the blank canvas: the operator must learn
-            // that the background image was refused.
+            // An oversized header (or interlaced image data inflating past
+            // it) is an error for the whole frame, not a silent fall-back to
+            // the blank canvas: the operator must learn that the background
+            // image was refused.
             if (imageGuard.isPng(buf)) imageGuard.assertPngDimensions(buf, { maxPixels: MAX_IMAGE_PIXELS });
             try {
                 const png = PNG.sync.read(buf);
+                if (warn) warn(null);
                 return new Canvas(png.width, png.height, new Uint8Array(png.data));
             } catch (e) {
-                /* blank */
+                if (warn) {
+                    warn(
+                        "background image (msg." +
+                            imageProperty +
+                            ") could not be decoded as PNG, drawing on a blank canvas: " +
+                            (e && e.message ? e.message : String(e))
+                    );
+                }
             }
         }
         const c = new Canvas(w, h);
@@ -438,12 +517,7 @@ module.exports = function (RED) {
         node.pointRadius = clampInt(config.pointRadius, 1, 256, 3);
         node.kpThreshold = clampFloat(config.kpThreshold, -1e9, 1e9, 0.5);
         node.polygonClosed = config.polygonClosed !== false && config.polygonClosed !== "false";
-        try {
-            node.skeleton = config.skeleton ? JSON.parse(config.skeleton) : [];
-            if (!Array.isArray(node.skeleton)) node.skeleton = [];
-        } catch (e) {
-            node.skeleton = [];
-        }
+        node.skeleton = parseSkeleton(config.skeleton, (text) => node.warn(text));
         try {
             node.palette = config.palette ? JSON.parse(config.palette) : DEFAULT_PALETTE;
             if (!Array.isArray(node.palette) || !node.palette.length) node.palette = DEFAULT_PALETTE;
@@ -454,6 +528,13 @@ module.exports = function (RED) {
             .split(",")
             .map((s) => s.trim())
             .filter(Boolean);
+        // Background-image problems are warned once per distinct problem, not
+        // on every frame of a stream; a good image re-arms the warning.
+        let lastImageWarning = null;
+        const warnBadImage = (text) => {
+            if (text !== null && text !== lastImageWarning) node.warn(text);
+            lastImageWarning = text;
+        };
         node.editorPreview = config.editorPreview !== false && config.editorPreview !== "false";
         node.previewWidth = clampInt(config.previewWidth, 16, 4096, 200);
         node.zoomWidth = clampInt(config.zoomWidth, 16, 4096, 500);
@@ -569,7 +650,7 @@ module.exports = function (RED) {
             }
         }
         function renderBoxes(msg) {
-            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight);
+            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight, warnBadImage);
             const boxes = decodeBoxes(flatOf(msg), shapeOf(msg), canvas);
             const out = [];
             for (const b of boxes) {
@@ -601,7 +682,7 @@ module.exports = function (RED) {
 
         // -- obb (rotated boxes) ----------------------------------------------
         function renderOBB(msg) {
-            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight);
+            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight, warnBadImage);
             const flat = flatOf(msg),
                 shape = shapeOf(msg);
             let N, A;
@@ -690,7 +771,26 @@ module.exports = function (RED) {
             const flat = flatOf(msg);
             const shape = shapeOf(msg);
             let H, W, classMap;
-            if (shape && shape.length === 4) {
+            if (shape && shape.length === 4 && shape[1] === 1) {
+                // [1, 1, H, W]: a single-channel binary mask. An arg-max over one
+                // channel is always class 0, so threshold instead: probabilities
+                // (all values in [0, 1], a sigmoid output) at 0.5, logits (any
+                // value outside [0, 1]) at 0, i.e. sigmoid(v) > 0.5.
+                H = shape[2];
+                W = shape[3];
+                requireElements(flat, H * W, "segmentation");
+                let logits = false;
+                for (let i = 0; i < H * W; i++) {
+                    if (flat[i] < 0 || flat[i] > 1) {
+                        logits = true;
+                        break;
+                    }
+                }
+                const cut = logits ? 0 : 0.5;
+                classMap = new Array(H * W);
+                for (let i = 0; i < H * W; i++) classMap[i] = flat[i] > cut ? 1 : 0;
+            } else if (shape && shape.length === 4) {
+                // [1, C, H, W] (NCHW): per-pixel arg-max over the C channels.
                 const C = shape[1];
                 H = shape[2];
                 W = shape[3];
@@ -723,7 +823,7 @@ module.exports = function (RED) {
                 }
                 classMap = flat.map((v) => Math.round(v));
             }
-            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight);
+            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight, warnBadImage);
             for (let y = 0; y < canvas.height; y++)
                 for (let x = 0; x < canvas.width; x++) {
                     const mh = Math.min(H - 1, Math.floor((y / canvas.height) * H)),
@@ -774,11 +874,11 @@ module.exports = function (RED) {
                 W = shape[2];
             } else
                 return {
-                    canvas: baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight),
+                    canvas: baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight, warnBadImage),
                     annotations: { mode: "instances", count: 0, instances: [] }
                 };
             requireElements(flat, N * H * W, "instances");
-            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight);
+            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight, warnBadImage);
             const sxk = canvas.width / W,
                 syk = canvas.height / H;
             const out = [];
@@ -847,7 +947,7 @@ module.exports = function (RED) {
                 V = Math.floor(flat.length / 2);
             }
             requireElements(flat, N * V * 2, "polygons");
-            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight);
+            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight, warnBadImage);
             const sx = node.normalizedCoords ? canvas.width : 1,
                 sy = node.normalizedCoords ? canvas.height : 1;
             const out = [];
@@ -905,7 +1005,7 @@ module.exports = function (RED) {
                 K = Math.floor(flat.length / 3);
             }
             requireElements(flat, P * K * 3, "keypoints");
-            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight);
+            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight, warnBadImage);
             const sx = node.normalizedCoords ? canvas.width : 1,
                 sy = node.normalizedCoords ? canvas.height : 1;
             const persons = [];
@@ -991,7 +1091,7 @@ module.exports = function (RED) {
             }
             const span = mx - mn || 1;
             const cmap = colormapFn(node.colormap);
-            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight);
+            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight, warnBadImage);
             for (let y = 0; y < canvas.height; y++)
                 for (let x = 0; x < canvas.width; x++) {
                     const mh = Math.min(H - 1, Math.floor((y / canvas.height) * H)),
@@ -1031,7 +1131,7 @@ module.exports = function (RED) {
             }
             const span = mx - mn || 1;
             const cmap = colormapFn(node.colormap);
-            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight);
+            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight, warnBadImage);
             const bin = new Uint8Array(H * W);
             let aboveCount = 0;
             for (let i = 0; i < H * W; i++)
@@ -1080,19 +1180,14 @@ module.exports = function (RED) {
         // -- classification banner --------------------------------------------
         function renderClassification(msg) {
             const flat = flatOf(msg);
-            // softmax -> normalized confidence (models usually output raw logits)
-            let mx = -Infinity;
-            for (const v of flat) if (v > mx) mx = v;
-            let sum = 0;
-            const probs = flat.map((v) => {
-                const e = Math.exp(v - mx);
-                sum += e;
-                return e;
-            });
-            for (let i = 0; i < probs.length; i++) probs[i] /= sum || 1;
+            // Models usually output raw logits -> softmax gives a normalized
+            // confidence. A vector that already is a probability distribution
+            // (a model with a softmax layer) is used as is: softmaxing it again
+            // flattens it (0.9 / 0.05 / 0.05 would read as 54 %).
+            const probs = isProbabilityVector(flat) ? flat.slice() : softmax(flat);
             const scored = probs.map((s, i) => ({ class: i, score: s })).sort((a, b) => b.score - a.score);
             const top = scored[0] || { class: -1, score: 0 };
-            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight);
+            const canvas = baseCanvas(msg, node.imageProperty, node.canvasWidth, node.canvasHeight, warnBadImage);
             const c = color(top.class + 1);
             canvas.fillRect(0, 0, canvas.width, 11, c, 220);
             canvas.text(2, 2, top.class + " " + Math.round(top.score * 100) + "%", [255, 255, 255], 1);

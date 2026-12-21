@@ -10,13 +10,23 @@
  * the JPEG check here only makes the limit uniform and the error message
  * ours.
  *
- * Nothing in here allocates in proportion to the declared size: the PNG
- * check reads eight fixed bytes, the JPEG check walks the marker table.
+ * The header check allocates nothing in proportion to the declared size: it
+ * reads eight fixed bytes of a PNG and walks the marker table of a JPEG.
+ *
+ * Interlaced (Adam7) PNGs need one more step. pngjs 7 inflates their image
+ * data with an unbounded zlib.inflateSync — only the non-interlaced path
+ * passes a maxLength — so a 600 KB file declaring 8x8 can inflate to
+ * hundreds of MB. For those the guard inflates the IDAT stream itself, capped
+ * at the exact raw size the header implies, and rejects the image when the
+ * stream holds more. That costs one extra inflate of a legitimate interlaced
+ * image, bounded by its declared (already capped) size.
  *
  * @module utils/image-guard
  */
 
 "use strict";
+
+const zlib = require("zlib");
 
 // 50 megapixels: 200 MB of RGBA, far above any model input and the editor
 // preview, far below the point where a decode starts hurting the process.
@@ -72,14 +82,17 @@ function checkDimensions(width, height, maxPixels) {
 }
 
 /**
- * Validate the IHDR dimensions of a PNG buffer.
+ * Validate the IHDR dimensions of a PNG buffer — and, for an interlaced
+ * PNG, that its image data does not inflate beyond what those dimensions
+ * hold (see the module comment).
  *
  * @param {Buffer} buf
  * @param {Object} [opts]
  * @param {number} [opts.maxPixels=50e6] - width*height cap
  * @returns {{width:number, height:number}} the declared size
- * @throws {Error} code EIMAGETOOLARGE when the cap is exceeded, EIMAGEHEADER
- *   when the buffer is not a PNG or the header is truncated / zero-sized
+ * @throws {Error} code EIMAGETOOLARGE when the cap is exceeded or interlaced
+ *   image data inflates past the declared size, EIMAGEHEADER when the buffer
+ *   is not a PNG or the header is truncated / zero-sized
  */
 function assertPngDimensions(buf, opts) {
     const maxPixels = resolveMaxPixels(opts);
@@ -90,7 +103,101 @@ function assertPngDimensions(buf, opts) {
         err.statusText = "bad image header";
         throw err;
     }
-    return checkDimensions(buf.readUInt32BE(16), buf.readUInt32BE(20), maxPixels);
+    const size = checkDimensions(buf.readUInt32BE(16), buf.readUInt32BE(20), maxPixels);
+    // IHDR data: width (4) height (4) bit depth (1) colour type (1)
+    // compression (1) filter (1) interlace (1) — interlace sits at byte 28.
+    if (buf.length > 28 && buf[28] === 1) assertInterlacedPngData(buf, size.width, size.height);
+    return size;
+}
+
+// Channels per pixel for each PNG colour type (grey, RGB, palette, grey+alpha,
+// RGBA). Unknown types are left to the decoder, which rejects them.
+const PNG_CHANNELS = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+
+// Adam7 passes: [xStart, yStart, xStep, yStep].
+const ADAM7 = [
+    [0, 0, 8, 8],
+    [4, 0, 8, 8],
+    [0, 4, 4, 8],
+    [2, 0, 4, 4],
+    [0, 2, 2, 4],
+    [1, 0, 2, 2],
+    [0, 1, 1, 2]
+];
+
+/**
+ * Exact size of the decompressed (still filtered) image data of an
+ * Adam7-interlaced PNG: per non-empty pass, one filter byte plus the packed
+ * pixel bytes for each row.
+ *
+ * @param {number} width
+ * @param {number} height
+ * @param {number} bitDepth
+ * @param {number} colorType
+ * @returns {number|null} byte count, or null for an unknown colour type
+ */
+function interlacedRawSize(width, height, bitDepth, colorType) {
+    const channels = PNG_CHANNELS[colorType];
+    if (!channels || !(bitDepth > 0)) return null;
+    const bitsPerPixel = channels * bitDepth;
+    let total = 0;
+    for (const [x0, y0, dx, dy] of ADAM7) {
+        const passWidth = width > x0 ? Math.ceil((width - x0) / dx) : 0;
+        const passHeight = height > y0 ? Math.ceil((height - y0) / dy) : 0;
+        if (passWidth === 0 || passHeight === 0) continue;
+        total += passHeight * (1 + Math.ceil((passWidth * bitsPerPixel) / 8));
+    }
+    return total;
+}
+
+/**
+ * Inflate the IDAT data of an interlaced PNG with the output capped at the
+ * raw size its header implies, so pngjs's own unbounded inflate of the same
+ * stream can never produce more. Throws when the stream inflates to more
+ * than that (a decompression bomb); corrupt data is left to the decoder.
+ *
+ * @param {Buffer} buf - a PNG whose header has already been checked
+ * @param {number} width
+ * @param {number} height
+ */
+function assertInterlacedPngData(buf, width, height) {
+    const expected = interlacedRawSize(width, height, buf[24], buf[25]);
+    if (expected === null) return; // unsupported format: pngjs refuses it itself
+    const idat = [];
+    let offset = 8;
+    while (offset + 8 <= buf.length) {
+        const length = buf.readUInt32BE(offset);
+        const type = buf.toString("latin1", offset + 4, offset + 8);
+        const start = offset + 8;
+        if (start + length > buf.length) break; // truncated: pngjs reports it
+        if (type === "IDAT") idat.push(buf.subarray(start, start + length));
+        if (type === "IEND") break;
+        offset = start + length + 4; // skip the CRC
+    }
+    if (idat.length === 0) return; // no image data: pngjs reports it
+    try {
+        zlib.inflateSync(Buffer.concat(idat), { maxOutputLength: expected });
+    } catch (e) {
+        if (e && (e.code === "ERR_BUFFER_TOO_LARGE" || e instanceof RangeError)) {
+            const err = new Error(
+                "invalid PNG image data: inflates to more than the " +
+                    expected +
+                    " bytes a " +
+                    width +
+                    "x" +
+                    height +
+                    " image holds"
+            );
+            err.code = "EIMAGETOOLARGE";
+            err.statusText = "image data too large";
+            throw err;
+        }
+        // Corrupt or truncated data is the decoder's to report: its own
+        // inflate of the same bytes fails at the same point, i.e. before
+        // producing more than `expected` bytes. (pngjs reads exactly the
+        // IDAT chunks found here, and refuses truncated chunks or data after
+        // IEND before inflating anything.)
+    }
 }
 
 /**
@@ -162,5 +269,6 @@ module.exports = {
     isJpeg,
     assertPngDimensions,
     assertJpegDimensions,
-    assertImageDimensions
+    assertImageDimensions,
+    interlacedRawSize
 };

@@ -24,9 +24,6 @@ const PERSIST_INTERVAL_MS = 30000;
 // whole blob each time; 100k numbers is ~1 MB, which is as much as a 30 s
 // cadence should cost. Larger buffers keep their newest samples.
 const MAX_PERSISTED_SAMPLES = 100000;
-// Default model for the Anthropic provider. Undated id: Anthropic serves the
-// current snapshot behind it, so a new node never starts on a retired one.
-const DEFAULT_ANTHROPIC_MODEL = "claude-haiku-5-5";
 
 const DEFAULT_SYSTEM_PROMPT =
     "You are an industrial sensor analyst. Analyse the time-series batch you " +
@@ -55,7 +52,9 @@ module.exports = function (RED) {
         // Configuration
         // ------------------------------------------------------------------
         node.provider = (config.provider || "anthropic").trim();
-        node.model = (config.model || DEFAULT_ANTHROPIC_MODEL).trim();
+        // An empty model falls back to the provider's default (see
+        // PROVIDERS in utils/llm-providers), set after the provider lookup.
+        node.model = typeof config.model === "string" ? config.model.trim() : "";
         node.apiUrl = (config.apiUrl || "").trim() || null;
 
         node.triggerMode = (config.triggerMode || "batch").trim();
@@ -65,6 +64,14 @@ module.exports = function (RED) {
         node.timeoutMs = clampInt(config.timeoutMs, 1000, 5 * 60 * 1000, 30000);
         node.maxBufferSize = clampInt(config.maxBufferSize, 1, 1000000, 10000);
         node.maxSamplesInPrompt = clampInt(config.maxSamplesInPrompt, 1, 10000, 100);
+        // The buffer never holds more than maxBufferSize, so a larger batch
+        // size would never fire in batch mode while the cap silently drops
+        // every sample. Fire at a full buffer instead, and say so.
+        let batchSizeClampedFrom = null;
+        if (node.triggerMode === "batch" && node.batchSize > node.maxBufferSize) {
+            batchSizeClampedFrom = node.batchSize;
+            node.batchSize = node.maxBufferSize;
+        }
 
         // Input mode: scalar (one number per msg, or numeric array) or
         // record (multi-column object per msg, e.g. {temp:65, pressure:4.5}).
@@ -114,7 +121,19 @@ module.exports = function (RED) {
             node.error("llm-analyzer: " + err.message);
             return;
         }
+        if (!node.model) node.model = providerMeta.defaultModel;
         node.providerCall = config.providerCall || providerMeta.call;
+        if (batchSizeClampedFrom !== null) {
+            node.warn(
+                "llm-analyzer: batch size " +
+                    batchSizeClampedFrom +
+                    " exceeds max buffer size " +
+                    node.maxBufferSize +
+                    " and could never be reached; batches fire at " +
+                    node.batchSize +
+                    " samples. Raise the max buffer size for larger batches."
+            );
+        }
         node.providerNeedsApiKey = providerMeta.needsApiKey;
         node.providerNeedsApiUrl = providerMeta.needsApiUrl === true;
 

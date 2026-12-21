@@ -1,6 +1,7 @@
 module.exports = function (RED) {
     "use strict";
     const { copyPassthrough } = require("./utils/message");
+    const { parseSensorValue, createSkippedFieldWarner } = require("./utils/sensor-value");
 
     // Upper bound for the sliding window. Every sample walks the live window —
     // and the order-statistic methods (IQR, percentile) sort it — so the ceiling
@@ -58,10 +59,21 @@ module.exports = function (RED) {
         this.iqrWarningMultiplier = clampFloat(config.iqrWarningMultiplier, 0.1, 100, 1.2);
 
         // Threshold specific
-        this.minThreshold =
-            config.minThreshold !== "" && config.minThreshold !== undefined ? parseFloat(config.minThreshold) : null;
-        this.maxThreshold =
-            config.maxThreshold !== "" && config.maxThreshold !== undefined ? parseFloat(config.maxThreshold) : null;
+        // Optional limits: empty means "no limit" (null). Anything else goes
+        // through the config validator; an unparseable entry used to become
+        // NaN, which silently disabled the check — it now warns and is treated
+        // as "no limit", which is what the comparison effectively did.
+        const optionalFloat = function (raw, name) {
+            if (raw === undefined || raw === null) return null;
+            if (typeof raw === "string" && raw.trim() === "") return null;
+            const value = clampFloat(raw, -Number.MAX_VALUE, Number.MAX_VALUE, null);
+            if (value === null) {
+                node.warn("Ignoring " + name + " '" + raw + "': not a number (treated as not set)");
+            }
+            return value;
+        };
+        this.minThreshold = optionalFloat(config.minThreshold, "minThreshold");
+        this.maxThreshold = optionalFloat(config.maxThreshold, "maxThreshold");
         this.warningMargin = clampFloat(config.warningMargin, 0, 100, 10);
 
         // Percentile specific (0 is a valid percentile)
@@ -75,8 +87,7 @@ module.exports = function (RED) {
         this.emaMethod = config.emaMethod || "stddev";
 
         // CUSUM specific
-        this.cusumTarget =
-            config.cusumTarget !== "" && config.cusumTarget !== undefined ? parseFloat(config.cusumTarget) : null;
+        this.cusumTarget = optionalFloat(config.cusumTarget, "cusumTarget");
         this.cusumThreshold = clampFloat(config.cusumThreshold, 0.1, 10000, 5.0);
         this.cusumWarning = clampFloat(config.cusumWarning, 0.1, 10000, 3.5);
         this.cusumDrift = clampFloat(config.cusumDrift, 0, 1000, 0.5);
@@ -214,6 +225,11 @@ module.exports = function (RED) {
         this.cusumPos = 0;
         this.cusumNeg = 0;
         this.initialized = false;
+        this.sensorBuffers = Object.create(null);
+        this.sensorMoments = Object.create(null);
+        this.sensorStates = Object.create(null);
+        this.sensorEma = Object.create(null);
+        this.sensorCusum = Object.create(null);
 
         // ---- Regime switching ----
         // The detector keeps its baseline as plain fields on `node` (the hot
@@ -247,6 +263,13 @@ module.exports = function (RED) {
         this.activeRegime = DEFAULT_REGIME;
         this.activeGroup = DEFAULT_REGIME;
 
+        // Upper bound for the number of (group, regime) states. maxRegimes only
+        // counts when a regime property is configured: Group By alone keeps
+        // one state per device, so maxGroups 3 means 3 devices, not 3 × 20.
+        function maxStates() {
+            return (node.regimeProperty ? node.maxRegimes : 1) * (node.groupBy ? node.maxGroups : 1);
+        }
+
         function freshRegimeState() {
             return {
                 dataBuffer: [],
@@ -275,9 +298,7 @@ module.exports = function (RED) {
             isEmpty: function () {
                 return node.dataBuffer.length === 0 && Object.keys(node.sensorBuffers).length === 0;
             },
-            max: function () {
-                return node.maxRegimes * (node.groupBy ? node.maxGroups : 1);
-            }
+            max: maxStates
         });
 
         // One state per (group, regime). Without grouping the key is the plain
@@ -323,9 +344,14 @@ module.exports = function (RED) {
             if (node.dataBuffer.length > node.windowSize) {
                 node.dataBuffer.shift();
                 const dropped = node.windowValues.shift();
-                node.running.remove(dropped);
+                const precise = node.running.remove(dropped);
                 node.runningRemovals++;
-                if (node.runningRemovals >= node.windowSize) {
+                // Rebuild once per full turnover (bounds the drift of the
+                // reverse update), and at once when the removal cancelled out
+                // most of the accumulator: a huge glitch leaving the window
+                // would otherwise leave a wrong mean / σ (even σ = 0) behind
+                // for up to windowSize − 1 samples.
+                if (!precise || node.runningRemovals >= node.windowSize) {
                     resyncWindow();
                 }
             }
@@ -342,6 +368,106 @@ module.exports = function (RED) {
             return { mean: node.running.mean(), stdDev: node.running.stdDev(), n: node.running.count() };
         }
 
+        /** The newest windowSize entries of a restored window. */
+        function trimWindow(values) {
+            return values.length > node.windowSize ? values.slice(values.length - node.windowSize) : values.slice();
+        }
+
+        /**
+         * Persistable copy of one state — the live one (the node itself) or a
+         * parked bundle. Arrays are copied: the context store may hold on to
+         * the object, and the live windows keep changing. The per-sensor
+         * accumulators are not saved; they are rebuilt from the windows.
+         */
+        function serialiseState(src) {
+            const out = {
+                dataBuffer: src.dataBuffer.slice(),
+                ema: src.ema,
+                cusumPos: src.cusumPos,
+                cusumNeg: src.cusumNeg,
+                initialized: src.initialized,
+                hysteresis: {
+                    lastAnomalyState: src.lastAnomalyState === true,
+                    consecutiveAnomalies: src.consecutiveAnomalies || 0,
+                    consecutiveNormals: src.consecutiveNormals || 0
+                }
+            };
+            const names = Object.keys(src.sensorBuffers || {});
+            if (names.length > 0) {
+                out.sensors = {};
+                names.forEach(function (name) {
+                    const st = src.sensorStates[name];
+                    const cusum = src.sensorCusum[name];
+                    out.sensors[name] = {
+                        buffer: src.sensorBuffers[name].slice(),
+                        ema: Number.isFinite(src.sensorEma[name]) ? src.sensorEma[name] : null,
+                        cusum: cusum ? { pos: cusum.pos, neg: cusum.neg } : null,
+                        hysteresis: st
+                            ? {
+                                  lastAnomalyState: st.lastAnomalyState,
+                                  consecutiveAnomalies: st.consecutiveAnomalies,
+                                  consecutiveNormals: st.consecutiveNormals
+                              }
+                            : null
+                    };
+                });
+            }
+            return out;
+        }
+
+        function finiteCount(raw) {
+            return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0;
+        }
+
+        /** Hysteresis counters from a saved state, onto `target` (node, bundle or sensor state). */
+        function restoreHysteresis(target, saved) {
+            if (!saved || typeof saved !== "object") return;
+            target.lastAnomalyState = saved.lastAnomalyState === true;
+            target.consecutiveAnomalies = finiteCount(saved.consecutiveAnomalies);
+            target.consecutiveNormals = finiteCount(saved.consecutiveNormals);
+        }
+
+        /**
+         * Per-sensor windows (object payloads) from a saved state, onto
+         * `target`. Windows are trimmed to the current windowSize and the
+         * accumulators rebuilt from them, so the moments match the window.
+         */
+        function restoreSensors(target, saved) {
+            if (!saved || typeof saved !== "object") return;
+            const buffers = Object.create(null);
+            const moments = Object.create(null);
+            const states = Object.create(null);
+            const emas = Object.create(null);
+            const cusums = Object.create(null);
+            Object.keys(saved)
+                .slice(0, MAX_SENSORS)
+                .forEach(function (name) {
+                    const entry = saved[name];
+                    if (!entry || !Array.isArray(entry.buffer)) return;
+                    const buffer = trimWindow(entry.buffer.filter(Number.isFinite));
+                    const running = new stats.RunningStats();
+                    buffer.forEach(function (v) {
+                        running.push(v);
+                    });
+                    buffers[name] = buffer;
+                    moments[name] = { running: running, removals: 0 };
+                    const st = { lastAnomalyState: false, consecutiveAnomalies: 0, consecutiveNormals: 0 };
+                    restoreHysteresis(st, entry.hysteresis);
+                    states[name] = st;
+                    emas[name] = Number.isFinite(entry.ema) ? entry.ema : null;
+                    const c = entry.cusum;
+                    cusums[name] = {
+                        pos: c && Number.isFinite(c.pos) ? c.pos : 0,
+                        neg: c && Number.isFinite(c.neg) ? c.neg : 0
+                    };
+                });
+            target.sensorBuffers = buffers;
+            target.sensorMoments = moments;
+            target.sensorStates = states;
+            target.sensorEma = emas;
+            target.sensorCusum = cusums;
+        }
+
         // Initialize state persistence using helper
         const persistence = persistenceHelper.initializeStatePersistence(node, {
             stateKey: "anomalyDetectorState",
@@ -354,9 +480,13 @@ module.exports = function (RED) {
             },
             onStateLoaded: function (state) {
                 if (state.dataBuffer && Array.isArray(state.dataBuffer)) {
-                    node.dataBuffer = state.dataBuffer;
+                    // Newest windowSize samples only: the window may have been
+                    // made smaller since the state was saved.
+                    node.dataBuffer = trimWindow(state.dataBuffer);
                     resyncWindow();
                 }
+                restoreHysteresis(node, state.hysteresis);
+                restoreSensors(node, state.sensors);
                 // The learned EMA / CUSUM state of the active baseline. Without
                 // it the status would claim a restore while the detector
                 // silently re-initialises: the first sample after a redeploy
@@ -380,26 +510,39 @@ module.exports = function (RED) {
                     if (typeof state.activeGroup === "string") node.activeGroup = state.activeGroup;
 
                     if (state.regimes && typeof state.regimes === "object") {
-                        const room = Math.max(0, node.maxRegimes * (node.groupBy ? node.maxGroups : 1) - 1);
-                        Object.keys(state.regimes)
-                            .slice(0, room)
-                            .forEach(function (key) {
-                                const saved = state.regimes[key];
-                                if (!saved || !Array.isArray(saved.dataBuffer) || key === activeKey) return;
-                                const bundle = freshRegimeState();
-                                bundle.dataBuffer = saved.dataBuffer;
-                                bundle.windowValues = saved.dataBuffer.map(function (d) {
-                                    return d.value;
-                                });
-                                bundle.windowValues.forEach(function (v) {
-                                    bundle.running.push(v);
-                                });
-                                if (saved.ema !== undefined) bundle.ema = saved.ema;
-                                if (Number.isFinite(saved.cusumPos)) bundle.cusumPos = saved.cusumPos;
-                                if (Number.isFinite(saved.cusumNeg)) bundle.cusumNeg = saved.cusumNeg;
-                                bundle.initialized = saved.initialized === true;
-                                node.regimes.set(key, bundle);
+                        // Parked states were saved least-recently-used first
+                        // (`regimeOrder` keeps that order even for keys that
+                        // look like integers, which object keys would sort).
+                        // When the limits were lowered, keep the most recently
+                        // used ones — the tail.
+                        const room = Math.max(0, maxStates() - 1);
+                        const order = Array.isArray(state.regimeOrder)
+                            ? state.regimeOrder.filter(function (key) {
+                                  return Object.prototype.hasOwnProperty.call(state.regimes, key);
+                              })
+                            : Object.keys(state.regimes);
+                        const keys = order.filter(function (key) {
+                            const saved = state.regimes[key];
+                            return key !== activeKey && saved && Array.isArray(saved.dataBuffer);
+                        });
+                        keys.slice(Math.max(0, keys.length - room)).forEach(function (key) {
+                            const saved = state.regimes[key];
+                            const bundle = freshRegimeState();
+                            bundle.dataBuffer = trimWindow(saved.dataBuffer);
+                            bundle.windowValues = bundle.dataBuffer.map(function (d) {
+                                return d.value;
                             });
+                            bundle.windowValues.forEach(function (v) {
+                                bundle.running.push(v);
+                            });
+                            if (saved.ema !== undefined) bundle.ema = saved.ema;
+                            if (Number.isFinite(saved.cusumPos)) bundle.cusumPos = saved.cusumPos;
+                            if (Number.isFinite(saved.cusumNeg)) bundle.cusumNeg = saved.cusumNeg;
+                            bundle.initialized = saved.initialized === true;
+                            restoreHysteresis(bundle, saved.hysteresis);
+                            restoreSensors(bundle, saved.sensors);
+                            node.regimes.set(key, bundle);
+                        });
                     }
                 }
 
@@ -426,13 +569,7 @@ module.exports = function (RED) {
                 }
             },
             getStateToSave: function () {
-                const state = {
-                    dataBuffer: node.dataBuffer,
-                    ema: node.ema,
-                    cusumPos: node.cusumPos,
-                    cusumNeg: node.cusumNeg,
-                    initialized: node.initialized
-                };
+                const state = serialiseState(node);
                 if (node.adaptiveEnabled) {
                     state.adaptiveState = node.adaptiveState;
                 }
@@ -441,14 +578,10 @@ module.exports = function (RED) {
                     state.activeGroup = node.activeGroup;
                     state.activeStateKey = swapper.activeKey();
                     state.regimes = {};
+                    state.regimeOrder = [];
                     node.regimes.forEach(function (bundle, key) {
-                        state.regimes[key] = {
-                            dataBuffer: bundle.dataBuffer,
-                            ema: bundle.ema,
-                            cusumPos: bundle.cusumPos,
-                            cusumNeg: bundle.cusumNeg,
-                            initialized: bundle.initialized
-                        };
+                        state.regimeOrder.push(key);
+                        state.regimes[key] = serialiseState(bundle);
                     });
                 }
                 return state;
@@ -543,6 +676,15 @@ module.exports = function (RED) {
             return diff / Math.max(stdDev, floor);
         }
 
+        // Deviation as a percentage of the baseline (EMA / MA "percentage"
+        // mode). A baseline of exactly 0 has no scale: any departure from it
+        // counts as exceeding every percentage threshold (it used to read as
+        // 0 %, so 20 × 0 followed by 1000 was "normal").
+        function percentDeviation(deviation, baseline) {
+            if (baseline === 0) return deviation === 0 ? 0 : Infinity;
+            return (deviation / Math.abs(baseline)) * 100;
+        }
+
         // Z-Score method with configurable thresholds (for msg.config override)
         function detectZScoreWithConfig(value, values, threshold, warning, moments) {
             // Single source of truth for mean/stdDev — utils/statistics is the canonical
@@ -635,12 +777,27 @@ module.exports = function (RED) {
             let isAnomaly = false;
             let reason = null;
 
-            // The warning band lies *inside* the limits, sized as a percentage of
-            // the limit's magnitude — so it also works for negative limits
+            // The warning band lies *inside* the limits. With both limits set
+            // it is sized as a percentage of the allowed range (max − min):
+            // 220..240 at 10 % warns below 222 and above 238. A percentage of
+            // each limit's own magnitude (24 / 22 V there) made the two bands
+            // overlap, so every in-range value was a warning. With a single
+            // limit there is no range, and the band is a percentage of that
+            // limit's magnitude — which also works for negative limits
             // (multiplying a negative limit by 1 ± margin moves it the wrong way).
             const margin = node.warningMargin / 100;
-            const minWarning = minThreshold !== null ? minThreshold + Math.abs(minThreshold) * margin : null;
-            const maxWarning = maxThreshold !== null ? maxThreshold - Math.abs(maxThreshold) * margin : null;
+            let minWarning = null;
+            let maxWarning = null;
+            if (minThreshold !== null && maxThreshold !== null) {
+                // At most half the range each: wider bands would overlap again.
+                const band = Math.max(0, maxThreshold - minThreshold) * Math.min(margin, 0.5);
+                minWarning = minThreshold + band;
+                maxWarning = maxThreshold - band;
+            } else if (minThreshold !== null) {
+                minWarning = minThreshold + Math.abs(minThreshold) * margin;
+            } else if (maxThreshold !== null) {
+                maxWarning = maxThreshold - Math.abs(maxThreshold) * margin;
+            }
 
             if (minThreshold !== null && value < minThreshold) {
                 severity = "critical";
@@ -732,7 +889,7 @@ module.exports = function (RED) {
                     isAnomaly = true;
                 }
             } else {
-                const deviationPercent = previousEma === 0 ? 0 : (deviation / Math.abs(previousEma)) * 100;
+                const deviationPercent = percentDeviation(deviation, previousEma);
                 if (deviationPercent > cfg.emaThreshold) {
                     severity = "critical";
                     isAnomaly = true;
@@ -829,7 +986,7 @@ module.exports = function (RED) {
                     isAnomaly = true;
                 }
             } else {
-                const deviationPercent = movingAverage === 0 ? 0 : (deviation / Math.abs(movingAverage)) * 100;
+                const deviationPercent = percentDeviation(deviation, movingAverage);
                 if (deviationPercent > cfg.maThreshold) {
                     severity = "critical";
                     isAnomaly = true;
@@ -865,11 +1022,7 @@ module.exports = function (RED) {
         //   sensorMoments — its Welford accumulator + removal count, kept in
         //     lockstep the way windowValues/running are for the single value;
         //     see pushSensorWindow().
-        node.sensorBuffers = Object.create(null);
-        node.sensorMoments = Object.create(null);
-        node.sensorStates = Object.create(null);
-        node.sensorEma = Object.create(null);
-        node.sensorCusum = Object.create(null);
+        // (initialised with the rest of the state, above the persistence setup)
 
         /**
          * Append a sample to one sensor's window, evicting the oldest once it
@@ -884,15 +1037,24 @@ module.exports = function (RED) {
 
             if (buffer.length > node.windowSize) {
                 const dropped = buffer.shift();
-                moments.running.remove(dropped);
+                const precise = moments.running.remove(dropped);
                 moments.removals++;
-                if (moments.removals >= node.windowSize) {
-                    moments.running.reset();
-                    moments.removals = 0;
-                    for (let i = 0; i < buffer.length; i++) {
-                        moments.running.push(buffer[i]);
-                    }
+                // Also rebuild at once when removing the sample cancelled out
+                // most of the accumulator (a glitch leaving the window).
+                if (!precise || moments.removals >= node.windowSize) {
+                    resyncSensorMoments(sensorName);
                 }
+            }
+        }
+
+        /** Rebuild one sensor's accumulator from its window. */
+        function resyncSensorMoments(sensorName) {
+            const buffer = node.sensorBuffers[sensorName];
+            const moments = node.sensorMoments[sensorName];
+            moments.running.reset();
+            moments.removals = 0;
+            for (let i = 0; i < buffer.length; i++) {
+                moments.running.push(buffer[i]);
             }
         }
 
@@ -948,6 +1110,9 @@ module.exports = function (RED) {
          * @param {Function} send
          * @param {Object} active - the resolved configuration (see resolveActiveConfig)
          */
+        // Warns once per field that earlier releases read as a number.
+        const warnSkippedFields = createSkippedFieldWarner(node);
+
         function processMultiSensorInput(msg, sensorData, send, active) {
             const results = {};
             let anyAnomaly = false;
@@ -957,15 +1122,19 @@ module.exports = function (RED) {
             const skippedSensors = [];
 
             const sensorNames = Object.keys(sensorData);
-            const minRequired = active.method === "iqr" ? 4 : 2;
+            const minRequired = minSamplesFor(active.method);
+            const notNumeric = [];
 
             sensorNames.forEach(function (sensorName) {
                 const rawValue = sensorData[sensorName];
-                const value = parseFloat(rawValue);
+                // Strict parse (utils/sensor-value), as in the other nodes: a
+                // date string, "65 °C", "123abc" or [7, 8] is not a reading —
+                // parseFloat made sensors of them (2024, 65, 123, 7).
+                const value = parseSensorValue(rawValue);
 
-                // Validate value is a finite number (catches NaN, Infinity, -Infinity)
-                if (!Number.isFinite(value)) {
+                if (value === null) {
                     skippedSensors.push({ name: sensorName, reason: "not a finite number", value: rawValue });
+                    notNumeric.push(sensorName);
                     debugLog("Skipping sensor " + sensorName + ": value is not a finite number (" + rawValue + ")");
                     return;
                 }
@@ -996,12 +1165,13 @@ module.exports = function (RED) {
                 // modify `values`, so the live window is handed over as is.
                 const buffer = node.sensorBuffers[sensorName];
                 let result = null;
-                if (buffer.length >= Math.min(node.windowSize, MIN_BASELINE)) {
+                const plan = scoringPlan(active.method, buffer.length);
+                if (plan === "before") {
                     result = detectWith(active, value, buffer, sensorMoments(sensorName), sensorName);
                     pushSensorWindow(sensorName, value);
                 } else {
                     pushSensorWindow(sensorName, value);
-                    if (buffer.length >= minRequired) {
+                    if (plan === "within" && buffer.length >= minRequired) {
                         result = detectWith(active, value, buffer, sensorMoments(sensorName), sensorName);
                     }
                 }
@@ -1060,6 +1230,8 @@ module.exports = function (RED) {
                     }
                 }
             });
+
+            if (notNumeric.length > 0) warnSkippedFields(sensorData, notNumeric);
 
             // Check if any valid sensors were processed
             const validSensorCount = Object.keys(results).length;
@@ -1156,6 +1328,51 @@ module.exports = function (RED) {
             node.cusumPos = savedPos;
             node.cusumNeg = savedNeg;
             return result;
+        }
+
+        /**
+         * How a sample is scored against the `len` samples already in its window:
+         *  - "before": against that window, then added to it (the norm once
+         *    the baseline holds min(windowSize, MIN_BASELINE) samples, and
+         *    always for "threshold", which needs no baseline at all);
+         *  - "within": added first and scored inside the window (short
+         *    baselines of the moment-based methods, see MIN_BASELINE);
+         *  - "wait": only added. Percentile bounds of a window that holds
+         *    the sample itself always contain it at the extremes of a short
+         *    window, so the 2nd sample used to be critical by construction.
+         */
+        function scoringPlan(method, len) {
+            if (method === "threshold" || len >= Math.min(node.windowSize, MIN_BASELINE)) return "before";
+            return method === "percentile" ? "wait" : "within";
+        }
+
+        /** Samples a window needs before a sample can be scored (warm-up display). */
+        function minSamplesFor(method) {
+            if (method === "threshold") return 0;
+            if (method === "percentile") return Math.min(node.windowSize, MIN_BASELINE);
+            return method === "iqr" ? 4 : 2;
+        }
+
+        /**
+         * A batch payload for the Batch Mode checkbox: an array of plain
+         * numbers / numeric strings, or the documented object form
+         * [{ value, timestamp }, …]. Objects with a `name` are the
+         * multi-sensor array form and stay out.
+         */
+        function isBatchPayload(payload) {
+            if (!Array.isArray(payload) || payload.length < 2) return false;
+            const first = payload[0];
+            if (first === null) return false;
+            if (typeof first !== "object") return true;
+            return first.value !== undefined && first.name === undefined;
+        }
+
+        /** Persist the state every 10th sample (single-value and multi-sensor alike). */
+        function countSampleForPersistence() {
+            node.sampleCount++;
+            if (node.stateManager && node.sampleCount % 10 === 0) {
+                persistCurrentState();
+            }
         }
 
         /**
@@ -1311,6 +1528,35 @@ module.exports = function (RED) {
             }
         }
 
+        // The thresholds the adaptive factor scales, per method (critical
+        // first). The fixed limits of "threshold" are the operator's own
+        // numbers and the percentile bounds are quantiles, not distances;
+        // neither has a threshold to adjust.
+        const ADAPTIVE_FIELDS = {
+            zscore: ["zscoreThreshold", "zscoreWarning"],
+            iqr: ["iqrMultiplier", "iqrWarning"],
+            ema: ["emaThreshold", "emaWarning"],
+            cusum: ["cusumThreshold", "cusumWarning"],
+            "moving-average": ["maThreshold", "maWarning"]
+        };
+
+        /**
+         * Adaptive info for a scored message: the learned stats plus the
+         * threshold the method actually used. Methods without an adjustable
+         * threshold report `adjustable: false` and no adjustment.
+         */
+        function adaptiveInfo(active) {
+            const info = getAdaptiveStats();
+            const fields = ADAPTIVE_FIELDS[active.method];
+            info.adjustable = Boolean(fields);
+            if (fields) {
+                info.adjustedThreshold = active[fields[0]];
+            } else {
+                delete info.thresholdAdjustment;
+            }
+            return info;
+        }
+
         /**
          * Get adaptive-adjusted threshold
          */
@@ -1416,18 +1662,14 @@ module.exports = function (RED) {
             // The legacy alias set only a critical z threshold; its warning
             // band sat at 67 % of it.
             const legacyThreshold = batch ? positiveOr(msg.threshold, null) : null;
-            let zscoreThreshold = positiveOr(
+            const zscoreThreshold = positiveOr(
                 cfg.zscoreThreshold,
                 legacyThreshold !== null ? legacyThreshold : node.zscoreThreshold
             );
-            let zscoreWarning = positiveOr(
+            const zscoreWarning = positiveOr(
                 cfg.zscoreWarning,
                 legacyThreshold !== null ? legacyThreshold * 0.67 : node.zscoreWarning
             );
-            // Apply adaptive threshold adjustment
-            zscoreThreshold = getAdaptiveThreshold(zscoreThreshold);
-            zscoreWarning = getAdaptiveThreshold(zscoreWarning);
-
             const iqrMultiplier = positiveOr(cfg.iqrMultiplier, node.iqrMultiplier);
             // Overriding only the critical multiplier drops the configured
             // warning multiplier (it may no longer lie inside the new band).
@@ -1436,7 +1678,7 @@ module.exports = function (RED) {
                     ? positiveOr(cfg.iqrWarningMultiplier, 0)
                     : positiveOr(cfg.iqrWarningMultiplier, node.iqrWarningMultiplier);
 
-            return {
+            const active = {
                 method: method,
                 zscoreThreshold: zscoreThreshold,
                 zscoreWarning: zscoreWarning,
@@ -1457,6 +1699,17 @@ module.exports = function (RED) {
                     cfg.hysteresisEnabled !== undefined ? cfg.hysteresisEnabled === true : node.hysteresisEnabled,
                 consecutiveCount: Math.max(1, Math.floor(positiveOr(cfg.consecutiveCount, node.consecutiveCount)))
             };
+            // Adaptive adjustment: every method's own threshold scales by the
+            // learned factor (all of them, since batch mode may score an
+            // ema / cusum request as z-score).
+            if (node.adaptiveEnabled) {
+                Object.keys(ADAPTIVE_FIELDS).forEach(function (m) {
+                    ADAPTIVE_FIELDS[m].forEach(function (field) {
+                        active[field] = getAdaptiveThreshold(active[field]);
+                    });
+                });
+            }
+            return active;
         }
 
         // ==========================================
@@ -1489,7 +1742,7 @@ module.exports = function (RED) {
 
             // Sliding window of the values *before* the one being scored
             const window = [];
-            const minRequired = effectiveMethod === "iqr" ? 4 : 2;
+            const minRequired = minSamplesFor(effectiveMethod);
 
             let count = 0;
             let sum = 0;
@@ -1500,10 +1753,11 @@ module.exports = function (RED) {
             for (let i = 0; i < values.length; i++) {
                 const item = values[i];
                 const isObject = typeof item === "object" && item !== null;
-                const value = parseFloat(isObject ? item.value : item);
+                const parsed = parseSensorValue(isObject ? item.value : item);
                 const timestamp = isObject && item.timestamp !== undefined ? item.timestamp : Date.now();
 
-                if (!Number.isFinite(value)) continue;
+                if (parsed === null) continue;
+                const value = parsed;
 
                 count++;
                 sum += value;
@@ -1511,13 +1765,15 @@ module.exports = function (RED) {
                 if (value < min) min = value;
                 if (value > max) max = value;
 
-                // Short baselines are scored within the window (see MIN_BASELINE)
-                const scoreWithin = window.length < Math.min(node.windowSize, MIN_BASELINE);
+                // Short baselines are scored within the window (see
+                // MIN_BASELINE / scoringPlan)
+                const plan = scoringPlan(effectiveMethod, window.length);
+                const scoreWithin = plan !== "before";
                 if (scoreWithin) {
                     window.push(value);
                 }
 
-                if (window.length < minRequired) {
+                if (plan === "wait" || window.length < minRequired) {
                     results.push({
                         index: i,
                         value: value,
@@ -1623,7 +1879,9 @@ module.exports = function (RED) {
                 // ==========================================
                 // FEEDBACK PROCESSING (Adaptive Thresholds)
                 // ==========================================
-                if (msg.feedback) {
+                // Only with adaptive mode on: otherwise `feedback` is just
+                // another property and the payload is scored as usual.
+                if (node.adaptiveEnabled && msg.feedback) {
                     processAdaptiveFeedback(msg.feedback);
                     const adaptiveStats = getAdaptiveStats();
                     node.status({
@@ -1640,9 +1898,10 @@ module.exports = function (RED) {
                     // Send feedback confirmation
                     const feedbackMsg = {
                         payload: adaptiveStats,
-                        topic: "adaptive-feedback",
+                        topic: node.outputTopic || "adaptive-feedback",
                         _msgid: msg._msgid
                     };
+                    copyPassthrough(feedbackMsg, msg);
                     send([feedbackMsg, null]);
                     done();
                     return;
@@ -1651,13 +1910,7 @@ module.exports = function (RED) {
                 // ==========================================
                 // BATCH PROCESSING MODE
                 // ==========================================
-                if (
-                    msg.batch === true ||
-                    (node.batchMode &&
-                        Array.isArray(msg.payload) &&
-                        msg.payload.length > 1 &&
-                        typeof msg.payload[0] !== "object")
-                ) {
+                if (msg.batch === true || (node.batchMode && isBatchPayload(msg.payload))) {
                     // Array of raw numbers for batch processing, scored with
                     // the same resolved configuration as the streaming paths
                     // (plus the legacy msg.method / msg.threshold aliases).
@@ -1665,9 +1918,10 @@ module.exports = function (RED) {
 
                     const batchMsg = {
                         payload: batchResult,
-                        topic: msg.topic || "batch-analysis",
+                        topic: node.outputTopic || msg.topic || "batch-analysis",
                         _msgid: msg._msgid
                     };
+                    copyPassthrough(batchMsg, msg);
 
                     // Broadcast via WebSocket
                     if (node.websocketEnabled) {
@@ -1756,11 +2010,27 @@ module.exports = function (RED) {
                 // carrying a fresh regime / group value must not create a state
                 // (and evict a real baseline from the LRU map) on its way out.
 
+                // Raw bytes are not a sensor object: a Buffer / typed array
+                // would otherwise be read as sensors "0", "1", … (one per byte).
+                if (Buffer.isBuffer(msg.payload) || ArrayBuffer.isView(msg.payload)) {
+                    errorHandler.handleNodeError(
+                        node,
+                        "Payload is a Buffer / typed array, not a number or sensor object — convert it first " +
+                            "(e.g. a change node with $number(), or msg.payload.toString())",
+                        msg,
+                        "warn",
+                        { statusText: "binary payload" }
+                    );
+                    done();
+                    return;
+                }
+
                 // Check if payload is JSON object or array (multi-sensor mode)
                 if (typeof msg.payload === "object" && msg.payload !== null && !Array.isArray(msg.payload)) {
                     // JSON object input: { "sensor1": 25.5, "sensor2": 30.2, ... }
                     switchRegime(msg);
                     processMultiSensorInput(msg, msg.payload, send, active);
+                    countSampleForPersistence();
                     done();
                     return;
                 } else if (Array.isArray(msg.payload) && msg.payload.length > 0 && typeof msg.payload[0] === "object") {
@@ -1773,6 +2043,7 @@ module.exports = function (RED) {
                     });
                     switchRegime(msg);
                     processMultiSensorInput(msg, sensorData, send, active);
+                    countSampleForPersistence();
                     done();
                     return;
                 }
@@ -1812,10 +2083,11 @@ module.exports = function (RED) {
                 // outlier inflate its own baseline: the z-score is then capped
                 // at sqrt(n − 1), so a small window could never reach a critical
                 // threshold however extreme the value.
-                const minRequired = active.method === "iqr" ? 4 : 2;
+                const minRequired = minSamplesFor(active.method);
 
                 let result = null;
-                if (node.windowValues.length >= Math.min(node.windowSize, MIN_BASELINE)) {
+                const plan = scoringPlan(active.method, node.windowValues.length);
+                if (plan === "before") {
                     result = detectWith(active, value, node.windowValues, liveMoments());
                     pushWindow(value);
                 } else {
@@ -1823,16 +2095,12 @@ module.exports = function (RED) {
                     pushWindow(value);
                     // Baseline still too short (see MIN_BASELINE): score the
                     // sample within the window it is part of.
-                    if (node.windowValues.length >= minRequired) {
+                    if (plan === "within" && node.windowValues.length >= minRequired) {
                         result = detectWith(active, value, node.windowValues, liveMoments());
                     }
                 }
 
-                // Persist state periodically (every 10th sample to reduce overhead)
-                node.sampleCount++;
-                if (node.stateManager && node.sampleCount % 10 === 0) {
-                    persistCurrentState();
-                }
+                countSampleForPersistence();
 
                 if (!result) {
                     node.status({
@@ -1872,9 +2140,13 @@ module.exports = function (RED) {
                         node.consecutiveNormals
                 );
 
+                // The reported severity follows the routing, as in the
+                // multi-sensor path: a sample held by the exit deadband is a
+                // "warning", one suppressed by consecutiveCount is "normal".
+                const severity = finalIsAnomaly ? (result.isAnomaly ? result.severity : "warning") : "normal";
+
                 // Update status
-                const statusColor =
-                    result.severity === "critical" ? "red" : result.severity === "warning" ? "yellow" : "green";
+                const statusColor = severity === "critical" ? "red" : severity === "warning" ? "yellow" : "green";
                 const statusShape = hysteresisApplied ? "ring" : "dot";
                 node.status({ fill: statusColor, shape: statusShape, text: result.statusText });
 
@@ -1883,7 +2155,7 @@ module.exports = function (RED) {
                     payload: value,
                     isAnomaly: finalIsAnomaly,
                     rawAnomaly: result.isAnomaly,
-                    severity: result.severity,
+                    severity: severity,
                     method: active.method,
                     bufferSize: node.dataBuffer.length,
                     windowSize: node.windowSize,
@@ -1900,8 +2172,7 @@ module.exports = function (RED) {
 
                 // Add adaptive threshold info
                 if (node.adaptiveEnabled) {
-                    outputMsg.adaptive = getAdaptiveStats();
-                    outputMsg.adaptive.adjustedThreshold = active.zscoreThreshold;
+                    outputMsg.adaptive = adaptiveInfo(active);
                 }
 
                 // Broadcast via WebSocket for real-time dashboards

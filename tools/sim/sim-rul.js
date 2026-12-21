@@ -1,4 +1,10 @@
-/* RUL confidence band: does a 90 % / 99 % band contain the true failure time 90 % / 99 % of the time? */
+/*
+ * RUL confidence band: does a 90 % / 99 % band contain the true failure time 90 % / 99 % of the time?
+ *
+ * node tools/sim/sim-rul.js [seeds per cell, default 60]
+ * 60 seeds are a quick look: the coverage scatters by about ±4 points (one
+ * standard error at 90 %). Use 1000 to judge calibration (±1 point).
+ */
 "use strict";
 const path = require("path");
 const H = require("./harness");
@@ -13,6 +19,7 @@ const t0 = Date.UTC(2026, 0, 1);
 const SLOPE = 0.5;
 const THRESH = 60;
 const N_OBS = 40;
+const SEEDS = Math.max(1, Math.floor(Number(process.argv[2])) || 60);
 const TRUE_RUL = (THRESH - 10) / SLOPE - (N_OBS - 1);
 
 function series(seed, sigma) {
@@ -61,11 +68,11 @@ async function coverage(level, sigma, runs) {
 
 (async () => {
     await H.startServer();
-    console.log(`Linear wear, true RUL at observation ${N_OBS} = ${TRUE_RUL} h; 60 seeds per cell`);
+    console.log(`Linear wear, true RUL at observation ${N_OBS} = ${TRUE_RUL} h; ${SEEDS} seeds per cell`);
     console.log("");
     for (const sigma of [1.0, 3.0]) {
         for (const level of [0.9, 0.99]) {
-            const c = await coverage(level, sigma, 60);
+            const c = await coverage(level, sigma, SEEDS);
             console.log(
                 `σ=${sigma.toFixed(1)}  level=${level}  coverage=${(c.coverage * 100).toFixed(0)} %  mean band width=${c.meanWidth.toFixed(1)} h  mean |error|=${c.meanAbsErr.toFixed(1)} h  bias=${c.bias >= 0 ? "+" : ""}${c.bias.toFixed(1)} h  (n=${c.n})`
             );

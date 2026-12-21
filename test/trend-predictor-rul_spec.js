@@ -137,18 +137,100 @@ describe("trend-predictor RUL", function () {
         expect(last.rul.model).toBe("linear");
     });
 
-    it("uses the configured Weibull shape and scale", async () => {
-        const values = Array.from({ length: 20 }, (_, i) => 31 + i);
-        const cfg = { failureThreshold: 100, degradationModel: "weibull", rulUnit: "hours", weibullBeta: 2 };
-        const a = await run(Object.assign({ weibullEta: 1000 }, cfg), values);
-        expect(a.last.rul.model).toBe("weibull");
-        expect(a.last.weibull.beta).toBe(2);
-        // D = 0.5: t_eq = η·sqrt(ln 2), target = η·sqrt(ln 10)
-        const expected = 1000 * (Math.sqrt(Math.log(10)) - Math.sqrt(Math.log(2)));
-        expect(a.last.rul.value).toBeCloseTo(expected, 3);
-        await helper.unload();
-        const b = await run(Object.assign({ weibullEta: 2000 }, cfg), values);
-        expect(b.last.rul.value).toBeCloseTo(2 * expected, 3);
+    describe("Weibull model", () => {
+        const HOUR = 3600000;
+        const base = {
+            failureThreshold: 100,
+            degradationModel: "weibull",
+            rulUnit: "hours",
+            weibullBeta: 2,
+            weibullEta: 1000,
+            confidenceLevel: 0.9
+        };
+        const rising = Array.from({ length: 20 }, (_, i) => 31 + i);
+        const aged = (hours) => (msg) => Object.assign(msg, { operatingHours: hours });
+        // remaining life that a share q of the assets aged t does not exceed (β = 2)
+        const quantile = (t, q, eta) => eta * Math.sqrt((t / eta) ** 2 - Math.log(1 - q)) - t;
+
+        it("reports the remaining life of assets that reached the current age", async () => {
+            const a = await run(base, rising, HOUR, aged(600));
+            expect(a.last.rul.model).toBe("weibull");
+            expect(a.last.rul.modelFallback).toBe(null);
+            expect(a.last.rul.value).toBeCloseTo(quantile(600, 0.5, 1000), 6);
+            expect(a.last.rul.lower).toBeCloseTo(quantile(600, 0.05, 1000), 6);
+            expect(a.last.rul.upper).toBeCloseTo(quantile(600, 0.95, 1000), 6);
+            expect(a.last.rul.confidence).toBe(null);
+            expect(a.last.rul.confidenceLevel).toBe(0.9);
+            expect(a.last.weibull.age).toBe(600 * HOUR);
+            expect(a.last.weibull.currentReliability).toBeCloseTo(Math.exp(-0.36), 9);
+            await helper.unload();
+            const b = await run(Object.assign({}, base, { weibullEta: 2000 }), rising, HOUR, aged(600));
+            expect(b.last.rul.value).toBeCloseTo(quantile(600, 0.5, 2000), 6);
+        });
+
+        it("does not read the measured level as an age", async () => {
+            const a = await run(base, rising, HOUR, aged(600));
+            await helper.unload();
+            const lower = rising.map((v) => v - 25);
+            const b = await run(base, lower, HOUR, aged(600));
+            expect(b.last.rul.value).toBeCloseTo(a.last.rul.value, 9);
+        });
+
+        it("still has a life ahead of an asset older than its B90 age", async () => {
+            const { last } = await run(base, rising, HOUR, aged(2500));
+            expect(last.rul.value).toBeCloseTo(quantile(2500, 0.5, 1000), 6);
+            expect(last.rul.value).toBeGreaterThan(0);
+        });
+
+        it("counts sampling intervals in the unit cycles", async () => {
+            const { last } = await run(Object.assign({}, base, { rulUnit: "cycles" }), rising, 2 * HOUR, aged(600));
+            expect(last.rul.value).toBeCloseTo(quantile(600, 0.5, 1000) / 2, 6);
+        });
+
+        it("keeps the status on the measured trend", async () => {
+            // 95 of 100 and rising by 1 per hour: about 5 h left, whatever the population does
+            const failing = Array.from({ length: 20 }, (_, i) => 76 + i);
+            const critical = await run(base, failing, HOUR, aged(100));
+            expect(critical.last.rul.value).toBeGreaterThan(500);
+            expect(critical.last.rul.status).toBe("critical");
+            expect(critical.last.weibull.trendRul / HOUR).toBeCloseTo(5, 6);
+            await helper.unload();
+            const flat = await run(base, Array(20).fill(40), HOUR, aged(100));
+            expect(flat.last.rul.status).toBe("stable");
+            expect(flat.last.rul.value).toBeCloseTo(quantile(100, 0.5, 1000), 6);
+            expect(flat.last.weibull.trendRul).toBe(null);
+        });
+
+        it("reports an asset past the threshold as failed at any age", async () => {
+            const { last } = await run(base, rising.concat([101, 102, 103]), HOUR, aged(10));
+            expect(last.rul.status).toBe("failed");
+            expect(last.rul.value).toBe(0);
+        });
+
+        it.each([
+            ["the operating age", base, undefined, /msg\.operatingHours/],
+            ["a valid operating age", base, aged(-5), /msg\.operatingHours/],
+            ["beta", Object.assign({}, base, { weibullBeta: "" }), aged(600), /shape β/],
+            ["eta", Object.assign({}, base, { weibullEta: "" }), aged(600), /characteristic life η/]
+        ])("fits the linear model and says so without %s", async (_, cfg, mapMsg, reason) => {
+            const { last } = await run(cfg, rising, HOUR, mapMsg);
+            expect(last.rul.model).toBe("linear");
+            expect(last.rul.modelFallback).toMatch(reason);
+            expect(last.rul.value).toBeCloseTo(50, 6);
+            expect(last.weibull).toBeUndefined();
+        });
+
+        it("applies the age to every sensor of a multi-sensor payload", async () => {
+            const { last } = await run(base, rising, HOUR, (msg) => ({
+                payload: { temp: msg.payload, vib: msg.payload / 2 },
+                timestamp: msg.timestamp,
+                operatingHours: 600
+            }));
+            for (const name of ["temp", "vib"]) {
+                expect(last.payload[name].rul.model).toBe("weibull");
+                expect(last.payload[name].rul.rul / HOUR).toBeCloseTo(quantile(600, 0.5, 1000), 6);
+            }
+        });
     });
 
     it("reports a lower bound of 0 as 0, not null", async () => {
