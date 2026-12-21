@@ -144,14 +144,34 @@ async function _httpCall({ url, headers, body, timeoutMs, fetchFn, providerLabel
     let rawText;
     try {
         try {
+            // Never follow redirects: fetch would re-send the API key header
+            // (x-api-key, x-goog-api-key, Authorization on the same origin)
+            // to wherever the Location points. "manual" hands the 3xx back
+            // so it can be reported with its status and target.
             res = await fetchFn(url, {
                 method: "POST",
                 headers,
                 body: typeof body === "string" ? body : JSON.stringify(body),
-                signal: controller.signal
+                signal: controller.signal,
+                redirect: "manual"
             });
         } catch (err) {
             throw wrapTransportError(err);
+        }
+        if (isRedirect(res)) {
+            let target = null;
+            if (res.headers && typeof res.headers.get === "function") target = res.headers.get("location");
+            // Free the connection; the redirect body is of no interest.
+            if (res.body && typeof res.body.cancel === "function") res.body.cancel().catch(() => {});
+            throw new LlmHttpError(
+                providerLabel +
+                    " API answered with a redirect (" +
+                    (res.status || "opaque") +
+                    (target ? " to " + String(target).slice(0, 200) : "") +
+                    "); redirects are not followed so the API key is not sent to another URL — " +
+                    "set the API URL to the final endpoint",
+                { status: res.status || undefined, kind: "redirect" }
+            );
         }
         try {
             // Race the body read against the abort signal so an injected or
@@ -201,6 +221,14 @@ async function _httpCall({ url, headers, body, timeoutMs, fetchFn, providerLabel
     }
 
     return { parsed, rawText, durationMs, status: res.status };
+}
+
+// A 3xx answer to a redirect: "manual" fetch. Browsers report an opaque
+// "opaqueredirect" response with status 0 instead; treat that alike.
+function isRedirect(res) {
+    if (!res) return false;
+    if (res.type === "opaqueredirect") return true;
+    return res.status >= 300 && res.status < 400 && res.status !== 304;
 }
 
 function _validateCommon(args, providerLabel, requireApiKey = true) {
@@ -504,14 +532,43 @@ async function callOllama(args) {
 // Provider registry
 // ---------------------------------------------------------------------------
 
+// `defaultModel` is what an llm-analyzer with an empty Model field sends. The
+// editor shows the same ids as placeholders (PROVIDER_HINTS in
+// llm-analyzer.html; a test keeps the two in sync). The Anthropic id is
+// undated: Anthropic serves the current snapshot behind it.
 const PROVIDERS = {
-    anthropic: { call: callAnthropic, defaultUrl: DEFAULT_ANTHROPIC_URL, needsApiKey: true, label: "Anthropic" },
-    openai: { call: callOpenAI, defaultUrl: DEFAULT_OPENAI_URL, needsApiKey: true, label: "OpenAI" },
-    google: { call: callGoogle, defaultUrl: DEFAULT_GOOGLE_URL, needsApiKey: true, label: "Google (Gemini)" },
-    ollama: { call: callOllama, defaultUrl: DEFAULT_OLLAMA_URL, needsApiKey: false, label: "Ollama" },
+    anthropic: {
+        call: callAnthropic,
+        defaultUrl: DEFAULT_ANTHROPIC_URL,
+        defaultModel: "claude-haiku-5-5",
+        needsApiKey: true,
+        label: "Anthropic"
+    },
+    openai: {
+        call: callOpenAI,
+        defaultUrl: DEFAULT_OPENAI_URL,
+        defaultModel: "gpt-4o-mini",
+        needsApiKey: true,
+        label: "OpenAI"
+    },
+    google: {
+        call: callGoogle,
+        defaultUrl: DEFAULT_GOOGLE_URL,
+        defaultModel: "gemini-3.8-flash",
+        needsApiKey: true,
+        label: "Google (Gemini)"
+    },
+    ollama: {
+        call: callOllama,
+        defaultUrl: DEFAULT_OLLAMA_URL,
+        defaultModel: "llama3.2",
+        needsApiKey: false,
+        label: "Ollama"
+    },
     "openai-compatible": {
         call: callOpenAICompatible,
         defaultUrl: null,
+        defaultModel: "llama-3.3-70b-versatile",
         needsApiKey: true,
         needsApiUrl: true,
         label: "OpenAI-compatible (Groq / Together / OpenRouter / …)"
@@ -724,22 +781,25 @@ function fillTemplate(template, vars) {
  *
  *   1. Direct `JSON.parse(text)` — works when the model behaved.
  *   2. Strip a markdown fence (```...``` or ```json...```) and parse the inside.
- *   3. Find the first top-level `{...}` or `[...]` substring and parse that.
+ *   3. Scan the balanced `{...}` / `[...]` spans in the prose, in order,
+ *      skipping spans that do not parse: the first one that parses to an
+ *      object wins; only if no object parses, the first parseable array
+ *      (at most MAX_JSON_CANDIDATES opening brackets are tried).
+ *      Prose such as "the last readings [65, 66, 91] look like this:
+ *      {"anomaly": true}" yields the object, not the readings, and
+ *      "The value {x} is odd. {...}" gets past the unparseable "{x}".
  *
  * Returns `{ ok: true, value }` on success, `{ ok: false, reason }` on
  * failure. The caller decides whether to surface as `node.error()` or
  * fall back to text mode.
  */
 function extractJson(text) {
-    if (typeof text !== "string") {
-        return { ok: false, reason: "non-string response" };
-    }
-    const trimmed = text.trim();
-    if (trimmed.length === 0) {
+    if (typeof text !== "string" || text.length === 0) {
         return { ok: false, reason: "empty response" };
     }
+    const trimmed = text.trim();
 
-    // 1. Direct.
+    // 1. Direct parse — also covers a response that is entirely an array.
     try {
         return { ok: true, value: JSON.parse(trimmed) };
     } catch (_) {
@@ -756,32 +816,61 @@ function extractJson(text) {
         }
     }
 
-    // 3. First balanced { … } or [ … ] substring. We do a naive bracket
+    // 3. Balanced spans embedded in prose. A brace/bracket matcher with a
     // scan that respects strings — good enough for typical LLM output.
-    const candidate = _findFirstBalanced(trimmed);
-    if (candidate) {
-        try {
-            return { ok: true, value: JSON.parse(candidate) };
-        } catch (_) {
-            /* fall through */
+    // A span that parses is skipped as a whole (the objects inside a parsed
+    // array belong to that array); after one that does not parse, or an
+    // opening bracket that never closes, the scan goes on from the next
+    // opening bracket — "{x} … {"a": 1}" or "[see {"a": 1}" still find the
+    // object.
+    let firstArray;
+    let foundArray = false;
+    let from = 0;
+    for (let attempts = 0; attempts < MAX_JSON_CANDIDATES; attempts++) {
+        const startIdx = _nextOpening(trimmed, from);
+        if (startIdx < 0) break;
+        const end = _matchingClose(trimmed, startIdx);
+        let value;
+        let parsed = false;
+        if (end >= 0) {
+            try {
+                value = JSON.parse(trimmed.slice(startIdx, end + 1));
+                parsed = true;
+            } catch (_) {
+                parsed = false;
+            }
         }
+        if (parsed && value !== null && typeof value === "object" && !Array.isArray(value)) {
+            return { ok: true, value };
+        }
+        if (parsed && !foundArray && Array.isArray(value)) {
+            firstArray = value;
+            foundArray = true;
+        }
+        from = parsed ? end + 1 : startIdx + 1;
     }
+    if (foundArray) return { ok: true, value: firstArray };
 
     return { ok: false, reason: "no parseable JSON in response" };
 }
 
-function _findFirstBalanced(s) {
-    const startIdx = (() => {
-        const obj = s.indexOf("{");
-        const arr = s.indexOf("[");
-        if (obj < 0) return arr;
-        if (arr < 0) return obj;
-        return Math.min(obj, arr);
-    })();
-    if (startIdx < 0) return null;
-    const open = s[startIdx];
-    const close = open === "{" ? "}" : "]";
-    let depth = 0;
+// Upper bound on the opening brackets step 3 tries, so a pathological
+// response ("{{{{…" or thousands of bracketed notes) cannot turn one
+// extraction into a quadratic scan / thousands of JSON.parse calls.
+const MAX_JSON_CANDIDATES = 200;
+
+function _nextOpening(s, from) {
+    const obj = s.indexOf("{", from);
+    const arr = s.indexOf("[", from);
+    if (obj < 0) return arr;
+    if (arr < 0) return obj;
+    return Math.min(obj, arr);
+}
+
+// Index of the bracket closing the one at `startIdx`, or -1. Brackets inside
+// JSON strings are ignored; a mismatched closer ends the attempt.
+function _matchingClose(s, startIdx) {
+    const stack = [];
     let inStr = false;
     let escaped = false;
     for (let i = startIdx; i < s.length; i++) {
@@ -798,16 +887,14 @@ function _findFirstBalanced(s) {
         }
         if (c === '"') {
             inStr = true;
-        } else if (c === open) {
-            depth++;
-        } else if (c === close) {
-            depth--;
-            if (depth === 0) {
-                return s.slice(startIdx, i + 1);
-            }
+        } else if (c === "{" || c === "[") {
+            stack.push(c === "{" ? "}" : "]");
+        } else if (c === "}" || c === "]") {
+            if (stack.pop() !== c) return -1;
+            if (stack.length === 0) return i;
         }
     }
-    return null;
+    return -1;
 }
 
 /**
