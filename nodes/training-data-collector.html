@@ -95,13 +95,10 @@
                 }
             }).trigger("change");
             
-            // Show/hide window settings based on mode
+            // Show/hide window settings (size and overlap) based on mode
             $("#node-input-mode").on("change", function() {
-                if ($(this).val() === "timeseries") {
-                    $("#window-settings-row").show();
-                } else {
-                    $("#window-settings-row").hide();
-                }
+                var timeseries = $(this).val() === "timeseries";
+                $("#window-settings-row, #window-overlap-row").toggle(timeseries);
             }).trigger("change");
             
             // Show/hide S3 credentials based on enabled
@@ -130,7 +127,9 @@
                 var total = train + val + test;
                 
                 if (total !== 100) {
-                    $("#split-warning").html('<span class="tdc-badge tdc-badge-warn">Sum: ' + total + '% (should be 100%)</span>');
+                    // The runtime scales the three shares to 100 %, so this
+                    // is a hint, not an error.
+                    $("#split-warning").html('<span class="tdc-badge tdc-badge-warn">Sum: ' + total + '% (will be scaled to 100%)</span>');
                 } else {
                     $("#split-warning").html('<span class="tdc-badge tdc-badge-ok"><i class="fa fa-check"></i> Valid</span>');
                 }
@@ -566,7 +565,7 @@
             <div id="window-overlap-row" class="tdc-config-item" style="margin-top: 12px; display: none;">
                 <label><i class="fa fa-clone"></i> Window Overlap (%)</label>
                 <input type="number" id="node-input-windowOverlap" placeholder="50" style="width: 100px;">
-                <div class="tdc-help-text">For LSTM/Transformer training: creates overlapping sequences.</div>
+                <div class="tdc-help-text">Time-Series mode: share of a window repeated in the next one (0 = back-to-back windows, 50 = each window starts half a window later).</div>
             </div>
             <div class="tdc-checkbox-row">
                 <input type="checkbox" id="node-input-flushOnDeploy">
@@ -581,7 +580,7 @@
                 <div class="tdc-config-item">
                     <label><i class="fa fa-trash-o"></i> Keep at most (files)</label>
                     <input type="number" id="node-input-maxFiles" min="0" placeholder="0">
-                    <div class="tdc-help-text">Oldest exported / rotated files of this dataset are deleted beyond this count. 0 = keep everything.</div>
+                    <div class="tdc-help-text">Counts exports, not single files: one export is all files sharing its timestamp (train / val / test splits + metadata); each rotated stream file counts as one. The oldest exports of this dataset are deleted beyond this count, never the one just written. 0 = keep everything.</div>
                 </div>
             </div>
         </div>
@@ -699,7 +698,11 @@
     <h3>Inputs</h3>
     <dl class="message-properties">
         <dt>payload <span class="property-type">object | array | number</span></dt>
-        <dd>Sensor data to collect. Can be object with named features, array of values, or single number.</dd>
+        <dd>Sensor data to collect. Can be object with named features, array of values, or single number.
+            With <i>Feature Source</i> = payload, the numeric keys of an object payload become the features —
+            except <code>label</code>, <code>severity</code>, <code>timestamp</code> and the payload key named by a
+            <code>payload.&lt;key&gt;</code> label or severity field: those are exported in their own columns and
+            never as features.</dd>
         <dt class="optional">label <span class="property-type">string</span></dt>
         <dd>Classification label for supervised learning.</dd>
         <dt class="optional">severity <span class="property-type">number</span></dt>
@@ -719,9 +722,28 @@
     <p><b>Collection Modes:</b></p>
     <ul>
         <li><b>Batch:</b> Collects samples in memory, exports on demand or when buffer is full.</li>
-        <li><b>Streaming:</b> Appends each sample directly to a JSONL file (rotated at the configured size).</li>
-        <li><b>Time-Series:</b> Creates sliding windows for sequence models (LSTM, Transformer).</li>
+        <li><b>Streaming:</b> Appends each sample directly to a JSONL file (rotated at the configured size).
+            Nothing else is written: auto-save and "save buffer on deploy" do not apply. The last
+            <i>Buffer Size</i> samples are kept in memory for <code>stats</code>, and an explicit
+            <code>msg.action = "export"</code> still writes them as a regular export.</li>
+        <li><b>Time-Series:</b> Creates sliding windows for sequence models (LSTM, Transformer). <i>Window Size</i>
+            samples form one window; <i>Window Overlap</i> sets how much of a window is repeated in the next.</li>
     </ul>
+
+    <p><b>Train/Val/Test Split:</b> the three shares are proportions — they are scaled so they add up to 100 %
+        (70/20/0 becomes 77.8/22.2/0; the node warns at deploy when they do not add up). A share of 0 % writes no
+        file for that split. Train and val are rounded down; the rounding remainder goes to test, or to train when
+        test is 0 %.</p>
+
+    <p><b>Keep at most (files):</b> counts <i>exports</i>, not single files. One export is every file sharing
+        its timestamp (<code>_train</code>, <code>_val</code>, <code>_test</code>, <code>_metadata</code>); each
+        rotated stream file is one export of its own. The oldest exports of this dataset in its output directory are
+        deleted beyond the limit — never the export just written, never the live <code>_stream.jsonl</code>.</p>
+
+    <p><b>Existing datasets:</b> the editor lists dataset files in <code>training-data/</code> and its
+        sub-directories (an <i>Output Path</i> such as <code>line1</code>, up to 4 levels deep). The download
+        endpoint <code>training-data-collector/download/&lt;name&gt;</code> takes the listed name, URL-encoded
+        (<code>line1%2Fmotor_….csv</code>); a bare file name is found in a sub-directory when it is unique.</p>
     
     <p><b>Label Modes:</b></p>
     <ul>

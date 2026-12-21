@@ -131,11 +131,20 @@ Or install directly from Node-RED:
 
 ### With Docker Compose (Recommended)
 
+The compose file mounts this checkout's `node_modules` into the container, so
+install the dependencies on the host first (as your own user — if Docker
+creates `node_modules` it is owned by root and a later `npm install` fails with
+`EACCES`):
+
 ```bash
+# From a clone of this repository
+npm install
+
 # Start Node-RED with the module
-docker-compose up -d
+docker compose up -d
 
 # Access at http://localhost:1880
+# (another port: NODE_RED_PORT=1890 docker compose up -d)
 ```
 
 ### Import Example Flows
@@ -393,7 +402,8 @@ pump-03/vibration ─┘    groupBy: "topic"
 - Tracks threshold exceedance per sensor
 
 **Weibull Analysis:**
-- Weibull remaining life from the configured shape β and characteristic life η (equivalent-age method)
+- Remaining life of assets that have reached the current operating age (`msg.operatingHours`), from your own shape β and characteristic life η, as median and interval
+- Status and routing still follow the measured trend, so a machine that fails early is not hidden by the statistics
 - **B-Life calculation** (B1, B5, B10, B50) - time when X% have failed
 - Failure mode classification (infant_mortality, useful_life, wear_out, rapid_wear_out)
 - MTTF calculation
@@ -1061,12 +1071,18 @@ node registers itself, so this is the node's own responsibility. If you use
 
 A wildcard permission (`*`) covers all of them.
 
-For operators under **NIS2** or an **IEC 62443** zone model this matters: the
-editor port is the only network surface these nodes add, every route on it is
-authenticated, every request-supplied file name is validated against an
-allowlist before it reaches the file system, and no node opens an outbound
-connection unless configured to (LLM provider, MLflow registry, WebSocket
-broadcast). Cybersecurity is one of the three most-cited barriers to
+For operators under **NIS2** or an **IEC 62443** zone model this matters: every
+route these nodes add to the editor port is authenticated, every
+request-supplied file name is validated against an allowlist before it reaches
+the file system, and no node opens an outbound connection unless configured to
+(LLM provider, MLflow registry, model download, remote inference bridge).
+
+One option adds a **second listening port**: anomaly-detector's *WebSocket
+Broadcast* starts its own WebSocket server (default port 1881, bound to all
+interfaces). It is off by default. When you enable it, set an auth token (an
+empty token means no authentication) and, for browser dashboards, an origin
+allowlist, and include the port in your zone model and firewall rules.
+Cybersecurity is one of the three most-cited barriers to
 condition-monitoring adoption — see
 [docs/RESEARCH-cm-pdm-landscape.md](docs/RESEARCH-cm-pdm-landscape.md).
 

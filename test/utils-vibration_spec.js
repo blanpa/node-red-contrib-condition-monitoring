@@ -13,6 +13,14 @@ describe("utils/vibration", function () {
             expect(t.class4).toMatchObject({ ab: 2.8, bc: 7.1, cd: 18.0, standard: "ISO 10816-1 (legacy)" });
         });
 
+        it("names the edition the limits come from, also when the rating is disabled", function () {
+            const rate = vibration.evaluateVibrationSeverity;
+            // `standard` stays without a year: flows compare against it
+            expect(rate(1, "group2_rigid", "mm_s")).toMatchObject({ standard: "ISO 20816-3", edition: "2022" });
+            expect(rate(1, "group2_rigid", "raw")).toMatchObject({ isValid: false, edition: "2022" });
+            expect(rate(1, "class1", "mm_s")).toMatchObject({ standard: "ISO 10816-1 (legacy)", edition: "1995" });
+        });
+
         it("rates zones against the selected table", function () {
             expect(vibration.evaluateVibrationSeverity(1.0, "group2_rigid", "mm_s").zone).toBe("A");
             expect(vibration.evaluateVibrationSeverity(2.0, "group2_rigid", "mm_s").zone).toBe("B");
@@ -80,6 +88,39 @@ describe("utils/vibration", function () {
             const r = vibration.velocityRmsFromAccelerationSpectrum([0, 5, 1500], [1, 1, 1], 10, 1000);
             expect(r.rms).toBe(0);
             expect(r.bins).toBe(0);
+        });
+    });
+
+    describe("isoEvaluationBand / bandResolution", function () {
+        it("uses 2–1000 Hz below 600 r/min and 10–1000 Hz otherwise", function () {
+            expect(vibration.isoEvaluationBand(300)).toEqual({ low: 2, high: 1000, note: null });
+            expect(vibration.isoEvaluationBand(599)).toMatchObject({ low: 2, high: 1000 });
+            expect(vibration.isoEvaluationBand(600)).toEqual({ low: 10, high: 1000, note: null });
+            expect(vibration.isoEvaluationBand(3000)).toMatchObject({ low: 10 });
+        });
+
+        it("keeps the 10 Hz edge when the speed is unknown", function () {
+            [0, undefined, null, NaN, -5, Infinity, "abc"].forEach(function (rpm) {
+                expect(vibration.isoEvaluationBand(rpm).low).toBe(10);
+            });
+        });
+
+        it("notes speeds below the 120 r/min the standard covers", function () {
+            const band = vibration.isoEvaluationBand(60);
+            expect(band.low).toBe(2);
+            expect(band.note).toMatch(/120 r\/min/);
+        });
+
+        it("says whether a frame resolves the band edge and how long it has to be", function () {
+            // 2560 Hz: 2048 samples = 1.25 Hz bins (resolves 2 Hz), 1024 = 2.5 Hz bins (does not)
+            expect(vibration.bandResolution(2048, 2560, 2)).toEqual({
+                resolved: true,
+                binWidth: 1.25,
+                minSamples: 2048
+            });
+            expect(vibration.bandResolution(1024, 2560, 2)).toMatchObject({ resolved: false, minSamples: 2048 });
+            expect(vibration.bandResolution(256, 2560, 10).resolved).toBe(true);
+            expect(vibration.bandResolution(0, 2560, 2).resolved).toBe(false);
         });
     });
 

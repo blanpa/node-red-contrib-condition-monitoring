@@ -613,6 +613,7 @@ msg = {
       machineClass: "group2_rigid", // group1_rigid | group1_flexible | group2_rigid | group2_flexible
                                     // | class1..class4 (legacy ISO 10816-1)
       standard: "ISO 20816-3",   // or "ISO 10816-1 (legacy)"
+      edition: "2022",           // edition the limits were taken from; "1995" for the legacy classes
       limits: { ab: 1.4, bc: 2.8, cd: 4.5 },    // mm/s zone boundaries
       zoneProgress: 11.8,        // % through the current zone
       conversion: "spectral-integration", // none | scale | spectral-integration | single-frequency
@@ -750,16 +751,19 @@ msg = {
   payload: 71.2,              // the current value
   rul: {
     value: 45.5,              // remaining useful life in `unit`; Infinity when no trend
+                              //   (Weibull: always finite, see below)
     unit: "hours",            // hours | minutes | days | cycles (cycles = samples)
     lower: 38.2,              // two-sided interval at the configured level;
     upper: 52.8,              //   lower can be 0 ("could fail now")
-    confidence: 0.93,         // R² of the fitted trend, 0 … 1
+    confidence: 0.93,         // R² of the fitted trend, 0 … 1; null with the Weibull model
     confidenceLevel: 0.95,    // the level the interval was computed for (0.5 … 0.9999)
                               // interval = delta method on the trend-line crossing time (slope and
-                              // level uncertainty); calibration on a noisy linear model gives roughly
-                              // 75–80 % coverage for a 90 % band — indicative, not a guarantee
+                              // level uncertainty and their covariance). Simulated linear wear with
+                              // white noise: a 90 % band covers 91 %. Holds only while the present
+                              // trend continues; expect less on real wear — not a guarantee
     status: "warning",        // "healthy", "warning", "critical", "failed", "stable"
     model: "linear",          // the model actually used: "linear", "exponential", "weibull"
+    modelFallback: null,      // why the configured model was not used, or null
     direction: "rising"       // "rising" | "falling"
   },
   degradation: {
@@ -773,15 +777,16 @@ msg = {
 
   // Only with the Weibull model
   weibull: {
-    beta: 2.5,                // configured shape parameter
+    beta: 1.5,                // configured shape parameter
     eta: 3600000000,          // configured characteristic life, in ms
     etaHours: 1000,
-    equivalentAge: 2.1e9,     // ms, see below
-    currentReliability: 0.29,
-    hazardRate: 1.6e-9,
+    age: 1800000000,          // msg.operatingHours, in ms
+    trendRul: 163800000,      // ms until the measured trend crosses the threshold; null without a trend
+    currentReliability: 0.70, // share of the population that reaches this age
+    hazardRate: 2.9e-10,      // per ms
     mttf: 3.2e9,              // ms
     failureMode: "wear_out",
-    bLife: { B1: 5.7e8, B5: 1.1e9, B10: 1.5e9, B50: 3.1e9 }   // ms
+    bLife: { B1: 1.7e8, B5: 5.0e8, B10: 8.0e8, B50: 2.8e9 }   // ms
   }
 }
 ```
@@ -797,10 +802,17 @@ msg = {
 - **Exponential** fits `y = a·e^(bt)` (a straight line in `ln y`). It needs
   positive values rising to a positive threshold; otherwise the node uses the
   linear model and says so in `rul.model`.
-- **Weibull** uses the configured β and η. The node does not know the asset's
-  age, so it reads the degradation fraction `level / threshold` as the failed
-  fraction and derives an *equivalent age* `η·(−ln(1−D))^(1/β)`; the RUL is the
-  time from there to the age at which reliability drops to 10 %.
+- **Weibull** needs β, η and the operating age in hours as `msg.operatingHours`
+  with every message; there are no assumed values. `rul.value` is the median
+  remaining life, in operating time, of assets that have already reached that
+  age, `η·[(t/η)^β + ln 2]^(1/β) − t`; `lower` and `upper` enclose
+  `confidenceLevel` of the remaining lives. The interval takes β and η as known:
+  estimated from a few failures they are not, and the true spread is wider.
+  Without β, η or the age the node fits the linear model, says so in
+  `rul.modelFallback` and warns once.
+- The Weibull result describes the population, not this machine. `rul.status`
+  and the output therefore follow the measured trend in every model;
+  `weibull.trendRul` is that trend's time to the threshold.
 - The trend is fitted over **time**, not over the sample index: a gap in the
   data counts for as long as it lasted (`rul` results carry `timeBased: true`).
   When timestamps do not increase strictly the fit falls back to the index.

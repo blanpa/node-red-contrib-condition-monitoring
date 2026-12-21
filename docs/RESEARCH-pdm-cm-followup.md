@@ -21,7 +21,10 @@
 > contradictions found between sources are reported as such. Toolkit statements
 > were checked against the code at v0.4.0 on the same day.
 >
-> Compiled 9 October 2026.
+> Compiled 9 October 2026. **Update, 21 December 2026:** the second follow-up
+> ([RESEARCH-pdm-cm-followup-2.md](RESEARCH-pdm-cm-followup-2.md)) takes up the
+> ten open questions below and corrects several statements of this document
+> (its section 9); the text here is unchanged.
 
 ---
 
@@ -1335,6 +1338,9 @@ Springer TinyML abstract (IdP redirect); the methods review's source
 ---
 
 ## Open questions
+
+Status as of 21 December 2026: see the table in
+[RESEARCH-pdm-cm-followup-2.md](RESEARCH-pdm-cm-followup-2.md#status-of-the-ten-open-questions).
 
 1. Envelope-vs-RMS/FFT detection lead time in hours or % of life on
    XJTU-SY/PRONOSTIA/IMS from a 2023–2026 peer-reviewed study — none found.

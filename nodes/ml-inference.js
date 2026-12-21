@@ -16,7 +16,7 @@ module.exports = function (RED) {
     const createModelDownloader = require("./ml-inference-download");
 
     // Path validator for sandboxed model loading
-    const { assertPath } = require("./utils/path-validator");
+    const { assertPath, validatePath } = require("./utils/path-validator");
     const { clampInt } = require("./utils/config-validator");
 
     // Model storage directory
@@ -77,6 +77,59 @@ module.exports = function (RED) {
             }
         }
         return assertPath(modelPath, options);
+    }
+
+    /**
+     * Check the weight files a TF.js model.json names before tfjs-node opens
+     * them. Up to 4.22.0 it joins every manifest path to the model's folder
+     * without looking where the result points, so a "../../x" in a model.json
+     * from someone else reads any file the runtime can read.
+     *
+     * A name has to stay inside the model's folder. A shard that is a symlink
+     * may point elsewhere only within the model-path allowlist.
+     *
+     * The loader walks the manifest by `length` and index, so an array-like
+     * object works for it as well: anything but real arrays of strings is
+     * refused instead of skipped.
+     *
+     * @param {string} localPath  model.json, or the directory that holds it
+     * @throws {Error} EPATHFORBIDDEN when a weight file is out of bounds
+     */
+    async function assertTfjsWeightPaths(localPath) {
+        let modelJsonPath = localPath;
+        let manifest;
+        try {
+            if (fs.statSync(localPath).isDirectory()) modelJsonPath = path.join(localPath, "model.json");
+            manifest = JSON.parse(await fs.promises.readFile(modelJsonPath, "utf8")).weightsManifest;
+        } catch (err) {
+            // Missing, a SavedModel directory or not JSON: nothing tfjs-node
+            // could take weight paths from. The loader reports the problem.
+            return;
+        }
+        if (manifest === undefined || manifest === null) return;
+
+        const refuse = function (detail) {
+            const err = new Error("Refusing to load " + modelJsonPath + ": " + detail);
+            err.code = "EPATHFORBIDDEN";
+            return err;
+        };
+        if (!Array.isArray(manifest)) throw refuse("weightsManifest is not an array");
+
+        const modelDir = path.dirname(modelJsonPath);
+        const allowedBases = getModelPathAllowlist().concat(modelDir);
+        for (const group of manifest) {
+            if (!group || !Array.isArray(group.paths)) throw refuse("weightsManifest entry without a paths array");
+            for (const shard of group.paths) {
+                if (typeof shard !== "string") throw refuse("weight path is not a string");
+                const shardPath = path.join(modelDir, shard); // as the loader does
+                if (
+                    !validatePath(shardPath, { allowedBases: [modelDir], followSymlinks: false }).ok ||
+                    !validatePath(shardPath, { allowedBases: allowedBases }).ok
+                ) {
+                    throw refuse("weight file outside the model's folder: " + shard);
+                }
+            }
+        }
     }
 
     // Global Python bridge instance (shared across all ml-inference nodes)
@@ -160,8 +213,11 @@ module.exports = function (RED) {
             RED.log.debug("[PythonBridge] " + err.message);
         });
 
+        // Set when this sidecar died on its own before it was ready.
+        let diedDuringStartup = false;
         bridge.on("exit", (info) => {
             RED.log.warn("[PythonBridge] Exited: " + JSON.stringify(info));
+            if (pythonBridge === bridge && !pythonBridgeReady) diedDuringStartup = true;
             // Drop the dead instance: the next request starts a new sidecar,
             // and each model handle reloads itself into it on first use.
             forgetPythonBridge(bridge);
@@ -172,12 +228,19 @@ module.exports = function (RED) {
             () => {
                 if (pythonBridge === bridge) {
                     pythonBridgeReady = true;
+                    pythonBridgeError = null;
                     RED.log.info("[PythonBridge] Started successfully");
                 }
                 return bridge;
             },
             (err) => {
-                if (pythonBridge === bridge) {
+                // A sidecar that dies during startup is reported by the
+                // manager as "exit" (synchronously, so the handler above has
+                // already forgotten it) before this rejection arrives. Its
+                // failure must still arm the back-off — otherwise every
+                // message spawned a new interpreter. A bridge dropped on
+                // purpose (deploy) emits no "exit" and is not recorded.
+                if (pythonBridge === bridge || diedDuringStartup) {
                     pythonBridgeError = err;
                     pythonBridgeErrorAt = Date.now();
                     forgetPythonBridge(bridge);
@@ -539,10 +602,11 @@ module.exports = function (RED) {
         let statusResetTimer = null;
         let lastInvalidInputWarning = 0;
 
-        // Auto-update timer (Phase 5)
+        // Auto-update timer (Phase 5). Not a plain setInterval: intervals above
+        // 2^31-1 ms (~24.8 days) overflow it and Node fires every 1 ms instead.
         let updateTimer = null;
         if (node.autoUpdate && node.updateCheckInterval > 0) {
-            updateTimer = setInterval(() => {
+            updateTimer = scheduleRepeating(() => {
                 if (
                     node.modelSource === "huggingface" ||
                     node.modelSource === "mlflow" ||
@@ -560,9 +624,6 @@ module.exports = function (RED) {
                     initializeModel({ keepOnFailure: true });
                 }
             }, node.updateCheckInterval * 1000);
-            if (updateTimer.unref) {
-                updateTimer.unref();
-            }
         }
 
         // Parse input shape
@@ -648,7 +709,7 @@ module.exports = function (RED) {
             // shadowed by an availability check, and which error you get depends
             // on the install. The other four loaders already validate first.
             if (!modelPath.startsWith("http://") && !modelPath.startsWith("https://")) {
-                resolveLocalModelPath(modelPath);
+                await assertTfjsWeightPaths(resolveLocalModelPath(modelPath));
             }
 
             const tensorflow = loadTensorFlowJS();
@@ -671,6 +732,7 @@ module.exports = function (RED) {
                         authToken || "",
                         expectedSha256
                     );
+                    await assertTfjsWeightPaths(localModelJson);
                     actualPath = "file://" + localModelJson;
                 }
 
@@ -870,6 +932,26 @@ module.exports = function (RED) {
             }
 
             await bridge.loadModel(containerPath, modelId, "auto");
+            let loadedInto = bridge;
+
+            // Heals itself like the Python handle: a MAX server that restarted
+            // (or a new bridge after a deploy) has never seen this model and
+            // answers 404 "Model … not loaded" — load it once more and retry
+            // instead of failing every prediction until the next redeploy.
+            async function withModel(call) {
+                const active = await ensureMaxBridge();
+                if (active !== loadedInto) {
+                    await active.loadModel(containerPath, modelId, "auto");
+                    loadedInto = active;
+                }
+                try {
+                    return await call(active);
+                } catch (err) {
+                    if (!/not loaded/i.test(String(err && err.message))) throw err;
+                    await active.loadModel(containerPath, modelId, "auto");
+                    return call(active);
+                }
+            }
 
             const handle = {
                 type: "max",
@@ -877,13 +959,11 @@ module.exports = function (RED) {
                 containerPath: containerPath,
                 modelId: modelId,
                 predict: async function (inputData) {
-                    const bridge = await ensureMaxBridge();
-                    const result = await bridge.predict(modelId, inputData);
+                    const result = await withModel((active) => active.predict(modelId, inputData));
                     return result.prediction;
                 },
                 batchPredict: async function (inputs) {
-                    const bridge = await ensureMaxBridge();
-                    const result = await bridge.batchPredict(modelId, inputs);
+                    const result = await withModel((active) => active.batchPredict(modelId, inputs));
                     return result.predictions;
                 },
                 unload: async function () {
@@ -1508,8 +1588,16 @@ module.exports = function (RED) {
             // can reshape the flat data back into [N,C,H,W] / [N,boxes,attrs].
             node._lastOutputShape = outputTensor.dims ? Array.from(outputTensor.dims) : null;
 
-            // Convert to array
-            return Array.from(outputTensor.data);
+            // Convert to a plain array (64-bit integer outputs become Numbers)
+            return tensorDataToArray(outputTensor.data, function () {
+                if (node._warnedInt64Precision) return;
+                node._warnedInt64Precision = true;
+                node.warn(
+                    "ONNX output '" +
+                        outputName +
+                        "' holds 64-bit integers beyond Number.MAX_SAFE_INTEGER; they are rounded to the nearest Number"
+                );
+            });
         }
 
         /**
@@ -1793,7 +1881,7 @@ module.exports = function (RED) {
 
             // Clear timers
             if (updateTimer) {
-                clearInterval(updateTimer);
+                updateTimer.cancel();
                 updateTimer = null;
             }
             if (statusResetTimer) {
@@ -1882,3 +1970,69 @@ module.exports = function (RED) {
         }
     });
 };
+
+/**
+ * A tensor's data as a plain JS array. 64-bit integer tensors (int64/uint64
+ * ONNX outputs: ArgMax, the label output of skl2onnx classifiers) come back
+ * as BigInt64Array/BigUint64Array, whose BigInt elements JSON.stringify
+ * refuses and Number arithmetic throws on — so they become Numbers. Values
+ * beyond Number.MAX_SAFE_INTEGER are rounded to the nearest Number and
+ * `onPrecisionLoss()` is called once.
+ */
+function tensorDataToArray(data, onPrecisionLoss) {
+    if (!data) return [];
+    const isBig =
+        (typeof BigInt64Array !== "undefined" && data instanceof BigInt64Array) ||
+        (typeof BigUint64Array !== "undefined" && data instanceof BigUint64Array);
+    if (!isBig) return Array.from(data);
+    const out = new Array(data.length);
+    let lossy = false;
+    for (let i = 0; i < data.length; i++) {
+        const v = data[i];
+        if (v > Number.MAX_SAFE_INTEGER || v < -Number.MAX_SAFE_INTEGER) lossy = true;
+        out[i] = Number(v);
+    }
+    if (lossy && typeof onPrecisionLoss === "function") onPrecisionLoss();
+    return out;
+}
+
+// Longest delay setTimeout/setInterval accept; above it Node warns and uses 1 ms.
+const MAX_TIMER_DELAY_MS = 2147483647;
+
+/**
+ * Call `fn` every `intervalMs`, for any interval — also beyond the 2^31-1 ms
+ * a single timer can hold: long intervals are covered by a chain of shorter
+ * timeouts against a fixed deadline. The timers are unref'd (they never keep
+ * the process alive). Returns `{ cancel() }`.
+ */
+function scheduleRepeating(fn, intervalMs) {
+    let timer = null;
+    let cancelled = false;
+    let dueAt = Date.now() + intervalMs;
+    function arm() {
+        if (cancelled) return;
+        const delay = Math.max(0, Math.min(dueAt - Date.now(), MAX_TIMER_DELAY_MS));
+        timer = setTimeout(function () {
+            timer = null;
+            if (cancelled) return;
+            const due = Date.now() >= dueAt;
+            if (due) dueAt = Date.now() + intervalMs;
+            // Re-arm before the call, so a throwing check keeps the schedule.
+            arm();
+            if (due) fn();
+        }, delay);
+        if (timer.unref) timer.unref();
+    }
+    arm();
+    return {
+        cancel: function () {
+            cancelled = true;
+            if (timer) clearTimeout(timer);
+            timer = null;
+        }
+    };
+}
+
+module.exports.scheduleRepeating = scheduleRepeating;
+module.exports.tensorDataToArray = tensorDataToArray;
+module.exports.MAX_TIMER_DELAY_MS = MAX_TIMER_DELAY_MS;

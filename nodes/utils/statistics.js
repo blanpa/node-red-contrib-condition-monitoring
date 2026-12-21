@@ -452,6 +452,12 @@ function calculateEMA(values, alpha) {
  * r.mean();    // 42.5
  * r.stdDev();  // population std dev
  */
+// RunningStats.remove(): the share of the accumulated squared deviation a
+// single removal may take out before the remainder counts as imprecise.
+// 1e6 ⇒ at most ~6 of ~16 significant digits lost. A healthy sample only
+// gets there at |z| > 1000·√n, so the rebuild it triggers is rare.
+const REMOVE_PRECISION_RATIO = 1e6;
+
 class RunningStats {
     constructor() {
         this.n = 0;
@@ -482,22 +488,37 @@ class RunningStats {
      * Callers that need bit-exact reproducibility on a sliding window can
      * call `reset()` once the buffer fully turns over and re-push the live
      * window from scratch.
+     *
+     * Removing a value that dominated the accumulator (a 4294967295 glitch
+     * on a 50 ± 1 signal) is a catastrophic cancellation: the squared
+     * deviation taken out is ~10¹⁹ while what is left is ~10², so the
+     * remaining variance — and with it the mean — is rounding noise (or 0).
+     * The return value says whether the result can still be trusted:
+     * `false` means the caller must rebuild the accumulator from its window.
+     *
+     * @returns {boolean} true when the updated moments are still accurate
      */
     remove(value) {
-        if (typeof value !== "number" || !Number.isFinite(value)) return;
+        if (typeof value !== "number" || !Number.isFinite(value)) return true;
         if (this.n <= 1) {
             this.n = 0;
             this._mean = 0;
             this._m2 = 0;
-            return;
+            return true;
         }
         const newN = this.n - 1;
         const newMean = (this._mean * this.n - value) / newN;
         // m2_new = m2_old - (x - mean_old) * (x - mean_new)
-        this._m2 -= (value - this._mean) * (value - newMean);
+        const removed = (value - this._mean) * (value - newMean);
+        this._m2 -= removed;
         if (this._m2 < 0) this._m2 = 0; // guard against floating-point drift
         this._mean = newMean;
         this.n = newN;
+        // The subtraction loses about log10(removed / m2) of the ~16
+        // significant digits. Past REMOVE_PRECISION_RATIO (≈ 6 digits lost)
+        // the remainder is no longer trustworthy. A finite mean is required
+        // too: `mean * n` overflows for values near Number.MAX_VALUE.
+        return Number.isFinite(this._mean) && Number.isFinite(this._m2) && this._m2 * REMOVE_PRECISION_RATIO >= removed;
     }
 
     count() {

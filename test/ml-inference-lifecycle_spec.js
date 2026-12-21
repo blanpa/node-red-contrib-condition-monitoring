@@ -14,6 +14,7 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const crypto = require("crypto");
 const http = require("http");
 const EventEmitter = require("events");
 const { spawnSync } = require("child_process");
@@ -39,6 +40,10 @@ const itIf = (cond) => (cond ? it : it.skip);
 const BUNDLED_ONNX = path.join(__dirname, "..", "nodes", "models", "bearing_fault_clf.onnx");
 const FIXTURES = path.join(__dirname, "fixtures");
 const FIXTURE_ONNX = path.join(FIXTURES, "model.onnx");
+// A TF.js manifest that is no array but still works for a loop over length and index.
+const ARRAY_LIKE_TFJS = JSON.stringify({
+    weightsManifest: { length: 1, 0: { paths: ["../../../../secret.bin"], weights: [] } }
+});
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Names, sizes and mtimes of everything under `dir` — to prove a load left it alone. */
@@ -152,6 +157,9 @@ describe("ml-inference lifecycle", () => {
             } else if (registryMode === "pickle") {
                 res.writeHead(200);
                 res.end(Buffer.from([0x80, 0x04, 0x95, 0x10, 0x00, 0x00]));
+            } else if (registryMode === "tfjs-array-like") {
+                res.writeHead(200);
+                res.end(ARRAY_LIKE_TFJS);
             } else {
                 res.writeHead(200);
                 res.end(fs.readFileSync(BUNDLED_ONNX));
@@ -270,7 +278,118 @@ describe("ml-inference lifecycle", () => {
         });
     });
 
+    describe("weight files of a local TF.js model", () => {
+        // A stand-in for tfjs-node, so these run without the optional runtime.
+        // `opened` lists what reached the loader: a refused model must not.
+        let opened;
+        let modelDir;
+
+        beforeEach(() => {
+            opened = [];
+            const load = async (url) => {
+                opened.push(url);
+                return { predict() {}, dispose() {} };
+            };
+            jest.doMock("@tensorflow/tfjs-node", () => ({ loadGraphModel: load, loadLayersModel: load }), {
+                virtual: true
+            });
+            modelDir = path.join(userDir, "ml-models", "m");
+            fs.mkdirSync(modelDir, { recursive: true });
+            fs.writeFileSync(path.join(modelDir, "weights.bin"), Buffer.alloc(4));
+            fs.writeFileSync(path.join(userDir, "secret.bin"), Buffer.alloc(4));
+        });
+
+        afterEach(() => {
+            jest.dontMock("@tensorflow/tfjs-node");
+        });
+
+        async function load(weightsManifest, modelPath) {
+            fs.writeFileSync(path.join(modelDir, "model.json"), JSON.stringify({ weightsManifest }));
+            const node = createNode({
+                id: "n1",
+                modelPath: modelPath || modelDir,
+                modelType: "tfjs",
+                warmup: false
+            });
+            await waitFor(() => node.modelLoaded || node.errors.length > 0);
+            return node;
+        }
+
+        it("loads a model whose shards lie in its folder, also in a subfolder", async () => {
+            fs.mkdirSync(path.join(modelDir, "shards"));
+            fs.writeFileSync(path.join(modelDir, "shards", "b.bin"), Buffer.alloc(4));
+            const node = await load([{ paths: ["weights.bin", "shards/b.bin"], weights: [] }]);
+            expect(node.errors).toEqual([]);
+            expect(opened).toHaveLength(1);
+        });
+
+        it.each([
+            ["a parent path", [{ paths: ["../../secret.bin"], weights: [] }]],
+            ["a parent path behind a valid shard", [{ paths: ["weights.bin", "x/../../../secret.bin"], weights: [] }]],
+            ["another model's folder", [{ paths: ["../other/weights.bin"], weights: [] }]],
+            // The loader walks both by length and index, so these work there too.
+            ["an array-like manifest", { length: 1, 0: { paths: ["../../secret.bin"], weights: [] } }],
+            ["array-like paths", [{ paths: { length: 1, 0: "../../secret.bin" }, weights: [] }]]
+        ])("refuses %s", async (_name, manifest) => {
+            for (const modelPath of [modelDir, path.join(modelDir, "model.json")]) {
+                const node = await load(manifest, modelPath);
+                expect(node.modelLoaded).toBeFalsy();
+                expect(node.errors.join(" ")).toMatch(/Refusing to load .*model\.json/);
+            }
+            expect(opened).toEqual([]);
+        });
+
+        it("refuses an array-like manifest in a pinned download, which mirrors no shard", async () => {
+            registryMode = "tfjs-array-like";
+            const node = createNode({
+                id: "n1",
+                modelSource: "url",
+                modelPath: registryUrl() + "/model.json",
+                modelType: "tfjs",
+                modelSha256: crypto.createHash("sha256").update(ARRAY_LIKE_TFJS).digest("hex"),
+                warmup: false
+            });
+            await waitFor(() => node.modelLoaded || node.errors.length > 0);
+            expect(node.errors.join(" ")).toMatch(/weightsManifest is not an array/);
+            expect(opened).toEqual([]);
+        });
+
+        it("follows a symlinked shard only within the allowed model folders", async () => {
+            const store = path.join(userDir, "ml-models", "blobs");
+            fs.mkdirSync(store);
+            fs.writeFileSync(path.join(store, "abc"), Buffer.alloc(4));
+            fs.symlinkSync(path.join(store, "abc"), path.join(modelDir, "inside.bin"));
+            fs.symlinkSync(path.join(userDir, "secret.bin"), path.join(modelDir, "outside.bin"));
+
+            const ok = await load([{ paths: ["inside.bin"], weights: [] }]);
+            expect(ok.errors).toEqual([]);
+            expect(opened).toHaveLength(1);
+
+            const refused = await load([{ paths: ["outside.bin"], weights: [] }]);
+            expect(refused.errors.join(" ")).toMatch(/outside the model's folder: outside\.bin/);
+            expect(opened).toHaveLength(1);
+        });
+    });
+
     describe("auto-update", () => {
+        it("does not fire a check interval beyond 24.8 days every millisecond", async () => {
+            // 30 days = 2.592e9 ms > 2^31-1: setInterval used to fall back to
+            // 1 ms and re-download the model hundreds of times per second.
+            const warnings = [];
+            const onWarning = (w) => warnings.push(w.name);
+            process.on("warning", onWarning);
+            try {
+                const node = customNode({ modelType: "onnx", autoUpdate: true, updateCheckInterval: 2592000 });
+                expect(node.updateCheckInterval).toBe(2592000);
+                await waitFor(() => node.modelLoaded || node.errors.length > 0);
+                await sleep(1000);
+                expect(registryHits).toBe(1);
+                expect(warnings).not.toContain("TimeoutOverflowWarning");
+            } finally {
+                process.removeListener("warning", onWarning);
+            }
+        });
+
         itIf(hasONNX)("keeps serving the loaded model when an update check fails", async () => {
             const node = customNode({ modelType: "onnx", autoUpdate: true, updateCheckInterval: 1 });
             await waitFor(() => node.modelLoaded);
@@ -443,6 +562,43 @@ describe("ml-inference lifecycle", () => {
             60000
         );
 
+        itIf(process.platform !== "win32")(
+            "backs off a sidecar that dies during startup instead of spawning one per message",
+            async () => {
+                // An interpreter that exists but dies before it signals ready
+                // (an import that fails, an OOM kill), after the spawn settle window.
+                const bin = path.join(userDir, "fakebin");
+                const spawnLog = path.join(userDir, "spawns.log");
+                fs.mkdirSync(bin);
+                fs.writeFileSync(spawnLog, "");
+                const script = "#!/bin/sh\necho spawn >> '" + spawnLog + "'\nsleep 0.3\nexit 7\n";
+                for (const name of ["python3", "python"]) {
+                    fs.writeFileSync(path.join(bin, name), script, { mode: 0o755 });
+                }
+                const spawns = () => fs.readFileSync(spawnLog, "utf8").split("\n").filter(Boolean).length;
+                const originalPath = process.env.PATH;
+                process.env.PATH = [bin, "/usr/bin", "/bin"].join(path.delimiter);
+                try {
+                    const node = createNode(bridgeConfig("n1"));
+                    await waitFor(() => node.errors.length > 0, 10000);
+                    expect(node.errors[0]).toMatch(/exited during startup \(code 7\)/);
+                    expect(spawns()).toBe(1);
+
+                    // Inside the back-off every further load is refused from the
+                    // cached error; it used to start one interpreter per message.
+                    for (let i = 0; i < 3; i++) {
+                        await infer(node, { loadModel: bridgeConfig("n1").modelPath });
+                    }
+                    expect(node.errors.length).toBeGreaterThanOrEqual(4);
+                    expect(node.errors.slice(1).every((e) => /exited during startup/.test(e))).toBe(true);
+                    expect(spawns()).toBe(1);
+                } finally {
+                    process.env.PATH = originalPath;
+                }
+            },
+            20000
+        );
+
         itIf(hasPython3)(
             "starts a new sidecar after the old one was killed",
             async () => {
@@ -469,11 +625,13 @@ describe("ml-inference lifecycle", () => {
         let maxServer;
         let maxCalls;
         let maxHealthy;
+        let maxLoaded;
         const originalUrl = process.env.MAX_ENGINE_URL;
 
         beforeEach(async () => {
             maxCalls = [];
             maxHealthy = true;
+            maxLoaded = new Set();
             maxServer = http.createServer((req, res) => {
                 let raw = "";
                 req.on("data", (c) => (raw += c));
@@ -485,8 +643,17 @@ describe("ml-inference lifecycle", () => {
                         return;
                     }
                     const body = raw ? JSON.parse(raw) : {};
+                    if (req.url === "/load") maxLoaded.add(body.model_id);
+                    if (req.url === "/unload") maxLoaded.delete(body.model_id);
+                    if (req.url === "/predict" && !maxLoaded.has(body.model_id)) {
+                        // What nodes/python/max_bridge.py answers for an unknown model id.
+                        res.writeHead(404, { "Content-Type": "application/json" });
+                        res.end(JSON.stringify({ success: false, error: "Model " + body.model_id + " not loaded" }));
+                        return;
+                    }
                     res.writeHead(200, { "Content-Type": "application/json" });
                     if (req.url === "/health") res.end(JSON.stringify({ status: "healthy" }));
+                    else if (req.url === "/predict") res.end(JSON.stringify({ success: true, prediction: [0.25] }));
                     else res.end(JSON.stringify({ success: true, model_id: body.model_id, backend: "onnx" }));
                 });
             });
@@ -513,6 +680,30 @@ describe("ml-inference lifecycle", () => {
             await closeNode(nodes.pop());
             // MAX models were never unloaded: they stayed resident in the server.
             expect(maxCalls).toContain("POST /unload");
+        });
+
+        it("reloads the model once when a restarted MAX server no longer has it", async () => {
+            const node = createNode(maxConfig("n1"));
+            await waitFor(() => node.modelLoaded || node.errors.length > 0);
+            expect(node.errors).toEqual([]);
+            expect((await infer(node, { payload: [1, 2, 3, 4, 5] })).error).toBeNull();
+
+            // The server restarts and forgets every model.
+            maxLoaded.clear();
+            maxCalls.length = 0;
+            const results = [];
+            for (let i = 0; i < 3; i++) results.push(await infer(node, { payload: [1, 2, 3, 4, 5] }));
+
+            // Every prediction used to fail with "Model … not loaded" until a redeploy.
+            expect(results.map((r) => r.error)).toEqual([null, null, null]);
+            expect(results[0].sent.prediction).toEqual([0.25]);
+            expect(maxCalls).toEqual([
+                "POST /predict",
+                "POST /load",
+                "POST /predict",
+                "POST /predict",
+                "POST /predict"
+            ]);
         });
 
         it("retries a bridge that was unavailable once the flows are redeployed", async () => {

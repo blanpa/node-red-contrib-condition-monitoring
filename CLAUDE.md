@@ -13,9 +13,9 @@ Published to npm; current line is **v0.4.x** (Beta). Pure CommonJS, runtime
 ## Commands
 
 ```bash
-npm test                 # jest, BOTH projects (unit + integration) — what CI runs
+npm test                 # unit project, then integration --runInBand — what CI runs
 npx jest --selectProjects unit          # unit only (fast, parallel)
-npx jest --selectProjects integration   # integration only (real Node-RED, serial)
+npx jest --selectProjects integration --runInBand   # integration only (real Node-RED, serial)
 npx jest path/to/_spec.js               # a single suite
                                         # NOT `--selectProjects unit path/…`: the flag is variadic,
                                         # swallows the path and runs the whole project
@@ -42,7 +42,8 @@ Before committing/pushing, the changes must pass the same gates CI enforces:
   map, field swapper — use it, don't hand-roll another copy),
   `signal-processing.js` (the signal-analyzer's FFT / filters / cepstrum /
   diagnosis rules as pure functions), `vibration.js` (ISO severity tables,
-  bearing geometry), `seeded-random.js`, `json-http-client.js` (request + retry
+  bearing geometry), `weibull.js` (lifetime statistics of the trend-predictor),
+  `seeded-random.js`, `json-http-client.js` (request + retry
   shared by the HTTP bridges).
 - **Non-node runtime modules** in `nodes/` (not registered, used by nodes):
   `websocket-manager.js`, `state-persistence.js`, `python-bridge-manager.js`,
@@ -87,7 +88,12 @@ a `path-validator` check before it reaches `fs` — see `safeChildPath()` in
 - **`unit`** — everything in `test/` except `test/integration/`, run in parallel.
 - **`integration`** — `test/integration/**`, run **serially** (each boots a real
   Node-RED instance on its own socket; `test/integration/red-runtime.js` is the
-  harness). Port contention / timeouts appear if run in parallel.
+  harness). Jest has no per-project worker limit — a `maxWorkers` inside a
+  project entry is ignored (that is what the old "Option maxWorkers is not
+  supported" warning was) and up to 7 suites overlapped. Serial is therefore
+  done in the `npm test` script (`--runInBand` on the integration run). A bare
+  `npx jest` or `npm run test:coverage` still runs both pools in parallel; the
+  harness survives that (random port + EADDRINUSE retry), it is just slower.
 
 Gotchas:
 - Keep integration test data **deterministic** — no `Math.random()` in assertions.

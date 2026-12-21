@@ -545,14 +545,16 @@ gaps below were verified against the code in September 2026; the ones marked
 - **PA (prognosis):** `trend-predictor` emits `rul`, `rulLower` and `rulUpper`
   for linear, exponential and Weibull models. **Done:** the configured
   `confidenceLevel` is honoured (it used to be hard-wired to 1.96 σ) and reported
-  with the result. Qualified in October 2026: the band is a delta-method
-  interval on the crossing time that omits the level–slope covariance, and the
-  Monte-Carlo check in `tools/sim` shows it under-covers (≈ 75–80 % at a
-  nominal 90 %); the Weibull model reads the degradation fraction as the failed
-  fraction and reports the distance to the unconditional B90 age, not the
-  conditional RUL of the reliability literature. Still open: a calibrated
-  band, conditional Weibull RUL and cost-optimal replacement timing (section
-  5.3) as node outputs — see the follow-up review, section 4.
+  with the result, and the delta-method interval on the crossing time includes
+  the level–slope covariance since December 2026: in the Monte-Carlo check in
+  `tools/sim` (linear trend, white noise) it covers 91 % at a nominal 90 %. On
+  real bearings the band remains uncalibrated. The Weibull model takes the
+  operating age with the message and reports the conditional remaining life
+  (median and interval) since December 2026.
+  Still open: a band calibrated on real wear and
+  cost-optimal replacement timing (section 5.3) as node outputs — see section 4
+  of the follow-up review and of the second one
+  ([RESEARCH-pdm-cm-followup-2.md](RESEARCH-pdm-cm-followup-2.md)).
 - **AG (advisory):** `llm-analyzer` sits right on the trend line of section 9.
   The benchmark evidence (the PHMForge tool ablation) supports giving the LLM
   structured findings from the other nodes (indicators, zones, fault-frequency

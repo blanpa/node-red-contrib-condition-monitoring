@@ -77,10 +77,18 @@
     consume objects/records (multi-value-processor, health-index, pca-anomaly,
     anomaly-detector multi-sensor, training-data-collector, llm-analyzer record).</p>
     <h3>Fields spec</h3>
-    <p>A JSON object mapping field name → spec. A numeric field is
-    <code>{ "mean": .., "noise": .., "trend": .., "min": .., "max": .. }</code>
-    (value = mean + trend·count + gaussian(noise)); a string/number is emitted as a
-    constant.</p>
+    <p>A JSON object mapping field name → spec. A numeric field is an object with
+    at least one of <code>{ "mean": .., "noise": .., "trend": .., "min": .., "max": .. }</code>
+    (value = mean + trend·count + gaussian(noise), then clamped to min/max). Every other
+    value — a string, number, boolean, <code>null</code>, an array such as
+    <code>"tags": ["line-1", "pump"]</code> or an object without those keys — is emitted
+    unchanged as a constant.</p>
+    <h3>Anomaly spikes and min/max</h3>
+    <p><code>min</code>/<code>max</code> bound the <i>normal</i> signal. An injected spike
+    (±spike σ × noise on one random numeric field) is added after that clamp, so it can
+    land outside min/max — e.g. a negative value for a field with <code>"min": 0</code>.
+    This keeps every spike visible and <code>msg.anomalyInjected</code> truthful; filter
+    or clamp downstream if a consumer cannot take values beyond the physical range.</p>
     <h3>Output</h3>
     <ul>
         <li><code>msg.payload</code> — the simulated record object</li>

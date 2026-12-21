@@ -8,8 +8,9 @@
  * http/https, want a per-request timeout and a bounded response, and share
  * one retry policy:
  *
- * - a connection error (the request never reached the server) is retried
- *   for every call;
+ * - a connection error (the request never reached the server, or the
+ *   connection broke before the response was complete — the server died
+ *   while answering) is retried for every call;
  * - a timeout is never retried — the server may still be executing the
  *   request, and repeating a 60 s predict triples the load exactly when the
  *   server is already overloaded;
@@ -79,7 +80,11 @@ const CONNECTION_ERROR_CODES = new Set([
  * the error body is not JSON), so callers can tell a client error from a
  * server/transport failure without parsing message strings. A timeout rejects
  * with `.code === "EREQUESTTIMEOUT"`, an oversized body with
- * `.code === "ERESPONSETOOLARGE"`.
+ * `.code === "ERESPONSETOOLARGE"`, a response whose connection closes before
+ * the body is complete with `.code === "ECONNRESET"` (no `.statusCode`, so
+ * the retry policy treats it as a connection error).
+ *
+ * The promise settles exactly once, whichever of these happens first.
  *
  * The body is serialised up front and sent with an explicit Content-Length:
  * without it Node uses chunked transfer-encoding, which minimal servers (the
@@ -89,7 +94,20 @@ const CONNECTION_ERROR_CODES = new Set([
  * @returns {Promise<*>} the parsed response body
  */
 function requestJson(options) {
-    return new Promise((resolve, reject) => {
+    return new Promise((resolvePromise, rejectPromise) => {
+        // A response can end, fail and close, and the request can time out
+        // on top of any of that: only the first outcome counts.
+        let settled = false;
+        const resolve = function (value) {
+            if (settled) return;
+            settled = true;
+            resolvePromise(value);
+        };
+        const reject = function (err) {
+            if (settled) return;
+            settled = true;
+            rejectPromise(err);
+        };
         const startTime = Date.now();
         let reported = false;
         const report = function (success) {
@@ -144,6 +162,27 @@ function requestJson(options) {
                     }
                     chunks.push(chunk);
                 });
+                // A server that dies after the headers (crash, OOM kill, a
+                // proxy dropping the upstream) never sends "end". Node reports
+                // that as "error" on the response (only when someone listens)
+                // and always as "close" — without these two the promise never
+                // settled and the caller waited forever.
+                const prematureClose = function (cause) {
+                    if (aborted) return;
+                    aborted = true;
+                    report(false);
+                    const err = new Error(
+                        `Connection closed before the response was complete (${received} bytes received): ` +
+                            `${options.method} ${options.path}`
+                    );
+                    err.code = "ECONNRESET";
+                    if (cause) err.cause = cause;
+                    reject(err);
+                };
+                res.on("error", prematureClose);
+                res.on("close", () => {
+                    if (!res.complete) prematureClose();
+                });
                 res.on("end", () => {
                     if (aborted) return;
                     report(res.statusCode < 400);
@@ -178,11 +217,13 @@ function requestJson(options) {
         });
 
         req.on("timeout", () => {
-            req.destroy();
+            // Settle first: destroying the request also closes a response
+            // that is still streaming, which must not win the race.
             report(false);
             const timeoutErr = new Error(options.timeoutMessage || "Request timeout");
             timeoutErr.code = TIMEOUT_CODE;
             reject(timeoutErr);
+            req.destroy();
         });
 
         if (payload) req.write(payload);

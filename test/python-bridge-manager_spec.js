@@ -91,6 +91,48 @@ const NEVER_READY_PY = ["import time", "time.sleep(60)", ""].join("\n");
 // Survives the 100ms spawn settle window, then dies without ever signalling ready.
 const DIES_EARLY_PY = ["import sys, time", "time.sleep(0.4)", "sys.exit(7)", ""].join("\n");
 
+// Signals ready, then neither answers commands nor reacts to SIGTERM: the
+// stand-in for python_bridge.py stuck in a long native call (its Python-level
+// SIGTERM handler only runs once the interpreter gets control back).
+const STUCK_PY = [
+    "import sys, json, signal, time",
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+    'print(json.dumps({"id": "ready", "success": True, "result": {}}))',
+    "sys.stdout.flush()",
+    "while True:",
+    "    time.sleep(1)",
+    ""
+].join("\n");
+
+/** A script that appends one line to `logFile` per interpreter start, then runs `body`. */
+function spawnLoggingPy(logFile, body) {
+    return ["import sys, json", "open(" + JSON.stringify(logFile) + ', "a").write("spawn\\n")', ...body, ""].join("\n");
+}
+
+/** Absolute path of a Python interpreter, so "python3" is a distinct second start candidate. */
+function pythonExecutable() {
+    for (const cmd of ["python3", "python"]) {
+        const r = spawnSync(cmd, ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" });
+        if (!r.error && r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+    }
+    return null;
+}
+
+function hasExited(proc) {
+    return proc.exitCode !== null || proc.signalCode !== null;
+}
+
+function waitForExit(proc, timeoutMs) {
+    return new Promise((resolve) => {
+        if (hasExited(proc)) return resolve(true);
+        const timer = setTimeout(() => resolve(false), timeoutMs);
+        proc.once("exit", () => {
+            clearTimeout(timer);
+            resolve(true);
+        });
+    });
+}
+
 describe("PythonBridgeManager", () => {
     let tmpDir;
     let fakeBridgeScript;
@@ -566,6 +608,90 @@ describe("PythonBridgeManager", () => {
             await expect(bridge.ping()).resolves.toEqual({ message: "pong" });
             await expect(bridge.loadModel("/nonexistent/model.txt", "m")).rejects.toThrow(/Unsupported model format/);
         }, 30000);
+
+        it("stop() force-kills a sidecar that ignores shutdown and SIGTERM, within a short grace", async () => {
+            const stuckScript = path.join(tmpDir, "stuck.py");
+            fs.writeFileSync(stuckScript, STUCK_PY);
+            // Default requestTimeout (60 s): stop() used to wait all of it for
+            // the unanswered "shutdown", then only sent SIGTERM — its SIGKILL
+            // fallback tested `!proc.killed`, which SIGTERM had already set.
+            bridge = new PythonBridgeManager({ bridgeScript: stuckScript, startupTimeout: 10000 });
+            await bridge.start();
+            const proc = bridge.process;
+            try {
+                const started = Date.now();
+                await bridge.stop();
+                expect(Date.now() - started).toBeLessThan(4500);
+                expect(await waitForExit(proc, 4000)).toBe(true);
+                expect(proc.signalCode).toBe("SIGKILL");
+            } finally {
+                if (!hasExited(proc)) proc.kill("SIGKILL");
+            }
+        }, 20000);
+
+        it("stop() does not wait out the grace when the sidecar exits on 'shutdown'", async () => {
+            bridge = new PythonBridgeManager({ bridgeScript: fakeBridgeScript, startupTimeout: 10000 });
+            await bridge.start();
+            const proc = bridge.process;
+            const started = Date.now();
+            await bridge.stop();
+            expect(Date.now() - started).toBeLessThan(1500);
+            expect(await waitForExit(proc, 2000)).toBe(true);
+            expect(proc.exitCode).toBe(0);
+        });
+
+        it("does not start another interpreter when a ready child dies inside the settle window", async () => {
+            const exe = pythonExecutable();
+            const log = path.join(tmpDir, "ready-then-dies.log");
+            const script = path.join(tmpDir, "ready_fast.py");
+            fs.writeFileSync(
+                script,
+                spawnLoggingPy(log, [
+                    'print(json.dumps({"id": "ready", "success": True, "result": {}}))',
+                    "sys.stdout.flush()",
+                    "for line in sys.stdin:",
+                    "    pass"
+                ])
+            );
+            // A wide settle window makes the race deterministic: the child is
+            // ready and dead long before the window ends.
+            bridge = new PythonBridgeManager({ pythonPath: exe, bridgeScript: script, spawnSettleMs: 1500 });
+            const exits = [];
+            bridge.on("exit", (info) => exits.push(info));
+            await bridge.start();
+            const first = bridge.process;
+            first.kill("SIGKILL");
+            expect(await waitForExit(first, 2000)).toBe(true);
+            // Past the settle window: the stale timer used to spawn the next
+            // candidate on a bridge whose owner had already dropped it.
+            await new Promise((resolve) => setTimeout(resolve, 1800));
+            const orphan = bridge.process;
+            if (orphan) orphan.kill("SIGKILL");
+            expect(orphan).toBeNull();
+            expect(exits).toHaveLength(1);
+            expect(fs.readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
+        }, 15000);
+
+        it("fails start() when the child dies inside the settle window, without trying another candidate", async () => {
+            const exe = pythonExecutable();
+            const log = path.join(tmpDir, "dies-at-once.log");
+            const script = path.join(tmpDir, "dies_at_once.py");
+            fs.writeFileSync(script, spawnLoggingPy(log, ["sys.exit(5)"]));
+            bridge = new PythonBridgeManager({
+                pythonPath: exe,
+                bridgeScript: script,
+                spawnSettleMs: 1500,
+                startupTimeout: 10000
+            });
+            const started = Date.now();
+            await expect(bridge.start()).rejects.toThrow(/exited during startup \(code 5/);
+            expect(Date.now() - started).toBeLessThan(1500);
+            await new Promise((resolve) => setTimeout(resolve, 1800));
+            const orphan = bridge.process;
+            if (orphan) orphan.kill("SIGKILL");
+            expect(orphan).toBeNull();
+            expect(fs.readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
+        }, 15000);
 
         it("rejects start() when the bridge never signals ready", async () => {
             bridge = new PythonBridgeManager({

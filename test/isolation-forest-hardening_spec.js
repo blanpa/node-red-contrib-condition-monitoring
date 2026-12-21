@@ -231,15 +231,14 @@ describe("isolation-forest-anomaly hardening", function () {
 
     describe("ring-buffer window", function () {
         it("scores the z-score fallback exactly as the array window did", function () {
-            // Window below the 10-sample training minimum: the fallback runs
-            // throughout, across many turnovers
-            const stub = build({ windowSize: 5 });
+            // The fallback runs until the 10-sample training minimum is
+            // reached (windowSize is clamped to that minimum, see below)
+            const stub = build({ windowSize: 50 });
             const rng = seededRandom(20);
             const window = [];
-            for (let i = 0; i < 200; i++) {
+            for (let i = 0; i < 9; i++) {
                 const v = 10 + rng.gauss();
                 window.push(v);
-                if (window.length > 5) window.shift();
 
                 const msg = output(feed(stub, { payload: v }));
                 if (window.length < 2) {
@@ -253,6 +252,25 @@ describe("isolation-forest-anomaly hardening", function () {
             }
             expect(stub.node.dataBuffer.toArray()).toEqual(window);
             expect(stub.node.isTrained).toBe(false);
+        });
+
+        it("clamps windowSize to the 10-sample training minimum, so small windows can still detect", function () {
+            // A window of 5 used to stay on the fallback forever, where a
+            // sample scored inside its own 5-sample window has |z| ≤ 2 < 3:
+            // nothing could ever be flagged
+            const stub = build({ windowSize: 5 });
+            expect(stub.node.windowSize).toBe(10);
+            let flagged = 0;
+            let method;
+            for (let i = 0; i < 300; i++) {
+                const v = i % 30 === 29 ? 1e6 : 10 + Math.sin(i);
+                const msg = output(feed(stub, { payload: v }));
+                method = msg.method;
+                if (msg.isAnomaly) flagged++;
+            }
+            expect(stub.node.isTrained).toBe(true);
+            expect(method).toBe("isolation-forest");
+            expect(flagged).toBeGreaterThan(0);
         });
 
         it("builds the training features from the window exactly as before", function () {

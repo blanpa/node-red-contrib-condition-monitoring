@@ -31,8 +31,28 @@ module.exports = function createMlflowClient(RED) {
     const MAX_MLFLOW_RESPONSE_BYTES = 8 * 1024 * 1024;
     const MLFLOW_TIMEOUT_MS = 15000;
 
-    function mlflowApiRequest(url, method, token, body) {
-        return new Promise((resolve, reject) => {
+    /**
+     * Send one request and buffer the reply. Resolves with
+     * `{ statusCode, statusMessage, body }` for any HTTP status; rejects on a
+     * transport error, the timeout, an oversized body, and a connection that
+     * closes before the body is complete (a server that dies mid-response
+     * never sends "end" — without that the promise never settled). Settles
+     * exactly once.
+     */
+    function sendMlflowRequest(url, method, token, body) {
+        return new Promise((resolvePromise, rejectPromise) => {
+            let settled = false;
+            const resolve = function (value) {
+                if (settled) return;
+                settled = true;
+                resolvePromise(value);
+            };
+            const reject = function (err) {
+                if (settled) return;
+                settled = true;
+                rejectPromise(err);
+            };
+
             const isHttps = url.startsWith("https");
             const protocol = isHttps ? https : http;
             const urlObj = new URL(url);
@@ -55,21 +75,23 @@ module.exports = function createMlflowClient(RED) {
                     // hostile or misconfigured endpoint's unbounded stream.
                     if (data.length > MAX_MLFLOW_RESPONSE_BYTES) {
                         overflow = true;
-                        res.destroy();
                         reject(new Error("MLflow response exceeds " + MAX_MLFLOW_RESPONSE_BYTES + " bytes"));
+                        res.destroy();
                     }
+                });
+                const prematureClose = function (cause) {
+                    const err = new Error("MLflow connection closed before the response was complete");
+                    err.code = "ECONNRESET";
+                    if (cause) err.cause = cause;
+                    reject(err);
+                };
+                res.on("error", prematureClose);
+                res.on("close", () => {
+                    if (!res.complete) prematureClose();
                 });
                 res.on("end", () => {
                     if (overflow) return;
-                    if (res.statusCode >= 200 && res.statusCode < 300) {
-                        try {
-                            resolve(data ? JSON.parse(data) : {});
-                        } catch (e) {
-                            reject(new Error("Invalid JSON response from MLflow"));
-                        }
-                    } else {
-                        reject(new Error(`MLflow API error: ${res.statusCode} ${res.statusMessage}`));
-                    }
+                    resolve({ statusCode: res.statusCode, statusMessage: res.statusMessage, body: data });
                 });
             });
             req.on("error", reject);
@@ -79,6 +101,18 @@ module.exports = function createMlflowClient(RED) {
             if (body) req.write(JSON.stringify(body));
             req.end();
         });
+    }
+
+    async function mlflowApiRequest(url, method, token, body) {
+        const res = await sendMlflowRequest(url, method, token, body);
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+            try {
+                return res.body ? JSON.parse(res.body) : {};
+            } catch (e) {
+                throw new Error("Invalid JSON response from MLflow");
+            }
+        }
+        throw new Error(`MLflow API error: ${res.statusCode} ${res.statusMessage}`);
     }
 
     // ========================================
@@ -108,54 +142,18 @@ module.exports = function createMlflowClient(RED) {
         async _request(method, endpoint, data = null) {
             if (!this.enabled) return null;
 
-            return new Promise((resolve, reject) => {
-                const url = `${this.trackingUri}${endpoint}`;
-                const isHttps = url.startsWith("https");
-                const protocol = isHttps ? https : http;
-
-                const urlObj = new URL(url);
-                const options = {
-                    hostname: urlObj.hostname,
-                    port: urlObj.port || (isHttps ? 443 : 80),
-                    path: urlObj.pathname + urlObj.search,
-                    method: method,
-                    headers: {
-                        "Content-Type": "application/json"
-                    }
-                };
-
-                if (this.token) {
-                    options.headers["Authorization"] = "Bearer " + this.token;
+            // Tracking is best effort: a black-holed MLflow host must not
+            // hold a request (and with it a node's close handler) forever —
+            // sendMlflowRequest bounds it by MLFLOW_TIMEOUT_MS.
+            const res = await sendMlflowRequest(`${this.trackingUri}${endpoint}`, method, this.token, data);
+            if (res.statusCode >= 200 && res.statusCode < 300) {
+                try {
+                    return res.body ? JSON.parse(res.body) : {};
+                } catch (e) {
+                    return {};
                 }
-
-                const req = protocol.request(options, (res) => {
-                    let responseData = "";
-                    res.on("data", (chunk) => (responseData += chunk));
-                    res.on("end", () => {
-                        if (res.statusCode >= 200 && res.statusCode < 300) {
-                            try {
-                                resolve(responseData ? JSON.parse(responseData) : {});
-                            } catch (e) {
-                                resolve({});
-                            }
-                        } else {
-                            reject(new Error(`MLflow API error: ${res.statusCode} - ${responseData}`));
-                        }
-                    });
-                });
-
-                req.on("error", reject);
-                // Tracking is best effort: a black-holed MLflow host must not
-                // hold a request (and with it a node's close handler) forever.
-                req.setTimeout(MLFLOW_TIMEOUT_MS, () => {
-                    req.destroy(new Error("MLflow request timed out after " + MLFLOW_TIMEOUT_MS + "ms"));
-                });
-
-                if (data) {
-                    req.write(JSON.stringify(data));
-                }
-                req.end();
-            });
+            }
+            throw new Error(`MLflow API error: ${res.statusCode} - ${res.body}`);
         }
 
         /**

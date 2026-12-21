@@ -114,12 +114,26 @@
             const $apiUrl = $("#node-input-apiUrl");
             const $apiKey = $("#node-input-apiKey");
             const $model = $("#node-input-model");
+            // The model ids must match PROVIDERS[*].defaultModel in
+            // nodes/utils/llm-providers.js: an empty Model field sends exactly
+            // that id at runtime (test/llm-analyzer-review_spec.js checks it).
+            let lastProvider = $provider.val();
             function applyHints() {
-                const h = PROVIDER_HINTS[$provider.val()];
+                const current = $provider.val();
+                const h = PROVIDER_HINTS[current];
                 if (!h) return;
                 $apiUrl.attr("placeholder", h.url);
                 $apiKey.attr("placeholder", h.keyHint);
-                if (!$model.val()) $model.attr("placeholder", h.model);
+                $model.attr("placeholder", h.model);
+                // Switching provider while the Model field still holds the
+                // previous provider's default (e.g. a freshly dropped node
+                // carries the Anthropic id) swaps in the new provider's
+                // default; a model the user typed is left alone.
+                const prev = PROVIDER_HINTS[lastProvider];
+                if (current !== lastProvider && prev && $model.val().trim() === prev.model) {
+                    $model.val(h.model);
+                }
+                lastProvider = current;
             }
             $provider.on("change", applyHints);
             applyHints();
@@ -398,7 +412,9 @@
                         <option value="ollama">Ollama (local)</option>
                         <option value="openai-compatible">OpenAI-compatible (Groq, Together, OpenRouter, …)</option>
                     </select>
-                    <div class="cm-help-text">Pick the provider; the URL and key fields adjust their hints automatically.</div>
+                    <div class="cm-help-text">Pick the provider; the URL and key fields adjust their hints automatically.
+                        An empty Model uses the provider's default (the placeholder shown); switching provider replaces
+                        the previous provider's default model id, a model you typed is kept.</div>
                 </div>
                 <div class="cm-config-item">
                     <label for="node-input-model"><i class="fa fa-microchip"></i> Model</label>
@@ -448,7 +464,7 @@
                 <div class="cm-config-item llm-row-batch">
                     <label for="node-input-batchSize"><i class="fa fa-database"></i> Batch size</label>
                     <input type="number" id="node-input-batchSize" min="1" max="1000">
-                    <div class="cm-help-text">Number of <span class="llm-row-batch-unit">samples</span> to collect before each LLM call (1–1000).</div>
+                    <div class="cm-help-text">Number of <span class="llm-row-batch-unit">samples</span> to collect before each LLM call (1–1000). At most the max buffer size.</div>
                 </div>
                 <div class="cm-config-item llm-row-interval">
                     <label for="node-input-intervalMs"><i class="fa fa-clock-o"></i> Interval (ms)</label>
@@ -599,7 +615,11 @@
         </dd>
 
         <dt class="optional">flush <span class="property-type">boolean</span></dt>
-        <dd>Manual mode only — set <code>true</code> to trigger an analysis now.</dd>
+        <dd>Manual mode only — set <code>true</code> to trigger an analysis now. The flush message is
+            <b>also an input</b>: a numeric <code>msg.payload</code> on it is added to the buffer as a sample
+            before the analysis runs. A pure trigger must carry no numeric payload — e.g. set
+            <code>msg.payload = ""</code> in a change node. (An inject node's default payload is a timestamp,
+            which would land in the batch as a value around 1.7e12.)</dd>
 
         <dt class="optional">prompt <span class="property-type">string</span></dt>
         <dd>Replaces the user-prompt template. Placeholders (<code>{sensor}</code> etc.) are still substituted.
@@ -641,6 +661,9 @@
         <li><b>Text</b> — LLM answers in free language; <code>msg.payload</code> is a string.</li>
         <li><b>JSON</b> — Operator pastes a sample JSON object into the schema field; the node appends an instruction to the system prompt asking the LLM to return that exact shape. The response is parsed and emitted as <code>msg.payload</code>. Optional <code>outputPath</code> (dot-notation) extracts a single field — useful for piping a numeric score into a threshold/switch node downstream.</li>
     </ul>
+    <p>When the answer wraps the JSON in prose, the node takes the first <code>{…}</code> object in it that parses —
+    bracketed numbers or notes before it (<code>"readings [65, 66, 91] … {…}"</code>) are skipped. Only when no
+    object parses does it fall back to the first parseable <code>[…]</code> array.</p>
     <p>If JSON parsing fails, the node emits a <code>node.error()</code> with the raw text in <code>msg.rawResponse</code>; nothing is sent on the success output.</p>
 
     <h3>Errors</h3>
@@ -654,11 +677,17 @@
     persisted state, when enabled).
     Successful outputs carry <code>msg.finishReason</code>, and <code>msg.truncated = true</code> when the answer was cut
     off at <i>max output tokens</i>.</p>
+    <p>Redirects are <b>not followed</b>: the API key header would be re-sent to wherever the redirect points.
+    A 3xx answer fails the call with an error naming the status and the target URL — set the API URL to the
+    final endpoint instead.</p>
 
     <h3>Trigger modes</h3>
     <ul>
-        <li><b>Batch</b> — accumulate <code>batchSize</code> samples (or records) then fire.</li>
-        <li><b>Manual</b> — fire only when an upstream message sets <code>msg.flush</code>.</li>
+        <li><b>Batch</b> — accumulate <code>batchSize</code> samples (or records) then fire. A batch size above
+            the max buffer size could never be reached; it is lowered to the max buffer size with a warning at
+            deploy.</li>
+        <li><b>Manual</b> — fire only when an upstream message sets <code>msg.flush</code> (its numeric payload, if
+            any, is ingested first — see <code>flush</code> above).</li>
         <li><b>Interval</b> — fire every <code>intervalMs</code> on whatever's in the buffer.</li>
     </ul>
 
@@ -675,6 +704,9 @@
     in-prompt sample list at 100 values to keep cost predictable.</p>
 
     <h3>Providers</h3>
+    <p>Default model when the Model field is empty: Anthropic <code>claude-haiku-5-5</code>, OpenAI
+    <code>gpt-4o-mini</code>, Google <code>gemini-3.8-flash</code>, Ollama <code>llama3.2</code>,
+    OpenAI-compatible <code>llama-3.3-70b-versatile</code>.</p>
     <ul>
         <li><b>Anthropic (Claude)</b> — native Messages API. <code>x-api-key</code> header.</li>
         <li><b>OpenAI (GPT)</b> — Chat Completions API. <code>Authorization: Bearer …</code>. The token limit is sent as <code>max_completion_tokens</code>.</li>

@@ -11,7 +11,7 @@
         "type": "comment",
         "z": "ex02-tab",
         "name": "Isolation forest with online retraining",
-        "info": "A function node produces a vibration-like value with occasional large spikes. The isolation-forest-anomaly node fills a 100-sample window, trains an ensemble of 100 trees, and retrains every 50 samples in online learning mode. Values isolated quickly by the forest are scored as anomalies and routed to output 2.",
+        "info": "A function node produces a vibration-like value with occasional large spikes. The isolation-forest-anomaly node fills a 100-sample window, trains an ensemble of 100 trees, and retrains every 50 samples in incremental learning mode. Values isolated quickly by the forest are scored as anomalies and routed to output 2.",
         "x": 200,
         "y": 40,
         "wires": []
@@ -57,7 +57,7 @@
         "windowSize": 100,
         "numEstimators": 100,
         "maxSamples": 256,
-        "learningMode": "online",
+        "learningMode": "incremental",
         "retrainInterval": 50,
         "adaptRate": 0.1,
         "persistState": false,

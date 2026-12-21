@@ -236,9 +236,12 @@ module.exports = function (RED) {
                     const target = getGroupState(key);
                     target.buffer = entry.buffer;
                     target.timestamps = Array.isArray(entry.timestamps) ? entry.timestamps : [];
+                    // The buffer may have been saved under a larger FFT / window
+                    // size: keep the newest samples the current one holds.
+                    trimToNewest(target, bufferLimit(node.mode));
                     target.sampleCount = entry.sampleCount || 0;
                     target.lastProcessedIndex = entry.lastProcessedIndex || 0;
-                    restored += entry.buffer.length;
+                    restored += target.buffer.length;
                 });
 
                 if (!state.groups && persistence) {
@@ -369,6 +372,14 @@ module.exports = function (RED) {
             isoResult.conversion = conversion.method;
             if (conversion.band) isoResult.band = conversion.band;
             if (conversion.frequency) isoResult.conversionFrequency = conversion.frequency;
+            if (conversion.bandResolved !== undefined) isoResult.bandResolved = conversion.bandResolved;
+            if (conversion.bandNote) {
+                isoResult.bandNote = conversion.bandNote;
+                if (!node.isoBandWarned) {
+                    node.isoBandWarned = true;
+                    node.warn("ISO 20816: " + conversion.bandNote);
+                }
+            }
 
             return {
                 rms: rms,
@@ -399,9 +410,12 @@ module.exports = function (RED) {
          * Convert a broadband RMS reading to RMS velocity in mm/s for the ISO
          * severity rating.
          *
-         * Velocity input only needs scaling. Acceleration input is integrated
-         * bin-wise in the frequency domain (v_k = a_k / 2πf_k) over the 10–1000 Hz
-         * band the standard prescribes, which is exact for any spectral content.
+         * Velocity input only needs scaling (and is *not* band-limited: the RMS
+         * of whatever the sensor delivers is rated). Acceleration input is
+         * integrated bin-wise in the frequency domain (v_k = a_k / 2πf_k) over
+         * the band the standard prescribes — 10–1000 Hz, or 2–1000 Hz when the
+         * shaft speed is known and below 600 r/min — which is exact for any
+         * spectral content.
          * That needs an actual waveform: `samples` is only passed when the
          * message carried a frame (array payload), never for a stream of scalar
          * readings, whose buffer is a time series of *values* and not a signal.
@@ -422,9 +436,9 @@ module.exports = function (RED) {
                 case "g":
                 case "m_s2": {
                     const toMs2 = inputUnit === "g" ? 9.80665 : 1;
-                    const spectral = integrateAccelerationToVelocity(samples, toMs2, samplingRate);
-                    if (spectral) return spectral;
                     const rpm = shaftSpeedRpm > 0 ? shaftSpeedRpm : node.shaftSpeed;
+                    const spectral = integrateAccelerationToVelocity(samples, toMs2, samplingRate, rpm);
+                    if (spectral) return spectral;
                     const convFreq = rpm > 0 ? rpm / 60 : 50; // Hz
                     return {
                         rmsVelocity: (rmsValue * toMs2 * 1000) / (2 * Math.PI * convFreq),
@@ -445,9 +459,16 @@ module.exports = function (RED) {
         // energies stay uncorrected. The whole frame matters: with 256 samples
         // of a 10 kHz capture the bins are 39 Hz wide, a 25 Hz (1500 rpm) line
         // leaks into the excluded DC bin and the velocity reads 40 % low.
-        function integrateAccelerationToVelocity(samples, toMs2, samplingRate) {
+        //
+        // The band's lower edge follows the shaft speed (vibration.isoEvaluationBand):
+        // 2 Hz below 600 r/min, so a slow machine's 1X line is not discarded. A
+        // frame whose bin width exceeds that edge cannot resolve the band; the
+        // result is still computed but flagged (bandResolved: false, bandNote)
+        // instead of silently reading low.
+        function integrateAccelerationToVelocity(samples, toMs2, samplingRate, shaftSpeedRpm) {
             const fs = samplingRate > 0 ? samplingRate : node.samplingRate;
-            if (!Array.isArray(samples) || samples.length < 16 || !(fs / 2 > vibration.ISO_BAND_LOW_HZ)) {
+            const isoBand = vibration.isoEvaluationBand(shaftSpeedRpm);
+            if (!Array.isArray(samples) || samples.length < 16 || !(fs / 2 > isoBand.low)) {
                 return null;
             }
             let n = 1;
@@ -463,11 +484,35 @@ module.exports = function (RED) {
             const r = vibration.velocityRmsFromAccelerationSpectrum(
                 spectrum.frequencies,
                 spectrum.magnitudes,
-                vibration.ISO_BAND_LOW_HZ,
+                isoBand.low,
                 fHigh
             );
             if (r.bins === 0) return null;
-            return { rmsVelocity: r.rms * 1000, method: "spectral-integration", band: [r.fLow, r.fHigh] };
+            const resolution = vibration.bandResolution(n, fs, isoBand.low);
+            const notes = [];
+            if (!resolution.resolved) {
+                notes.push(
+                    "frame of " +
+                        n +
+                        " samples at " +
+                        fs +
+                        " Hz has " +
+                        +resolution.binWidth.toPrecision(3) +
+                        " Hz bins, too coarse for the " +
+                        isoBand.low +
+                        " Hz band edge - velocity may read low; send at least " +
+                        resolution.minSamples +
+                        " samples per frame"
+                );
+            }
+            if (isoBand.note) notes.push(isoBand.note);
+            return {
+                rmsVelocity: r.rms * 1000,
+                method: "spectral-integration",
+                band: [r.fLow, r.fHigh],
+                bandResolved: resolution.resolved,
+                bandNote: notes.length > 0 ? notes.join("; ") : null
+            };
         }
 
         /**
@@ -521,9 +566,7 @@ module.exports = function (RED) {
                 return null;
             }
 
-            if (state.buffer.length > node.fftSize) {
-                state.buffer.shift();
-            }
+            trimToNewest(state, node.fftSize);
             if (!dueForAnalysis(state)) return null;
 
             // 0 = unknown. Gear-mesh matching needs the real shaft speed;
@@ -654,9 +697,7 @@ module.exports = function (RED) {
                 return null;
             }
 
-            if (state.buffer.length > node.fftSize) {
-                state.buffer.shift();
-            }
+            trimToNewest(state, node.fftSize);
             if (!dueForAnalysis(state)) return null;
 
             // Shaft frequency from the per-message / configured RPM
@@ -728,6 +769,23 @@ module.exports = function (RED) {
         }
 
         /**
+         * Keep only the newest `limit` samples of a group's buffer (and of its
+         * timestamps, which only the peaks mode fills). Cuts the whole excess,
+         * not one sample: a buffer that arrived longer than the limit — restored
+         * from persistence after the size was reduced — would otherwise stay
+         * overlong forever, and the transforms, which read the start of the
+         * buffer, would analyse its oldest samples.
+         */
+        function bufferLimit(mode) {
+            return mode === "vibration" || mode === "peaks" ? node.windowSize : node.fftSize;
+        }
+
+        function trimToNewest(state, limit) {
+            if (state.buffer.length > limit) state.buffer = state.buffer.slice(-limit);
+            if (state.timestamps.length > limit) state.timestamps = state.timestamps.slice(-limit);
+        }
+
+        /**
          * Whether a buffered-and-full group is due for another analysis.
          *
          * A frame (array payload) is analysed once per message. A stream of
@@ -759,9 +817,7 @@ module.exports = function (RED) {
                 return null;
             }
 
-            if (state.buffer.length > node.fftSize) {
-                state.buffer.shift();
-            }
+            trimToNewest(state, node.fftSize);
 
             if (!dueForAnalysis(state)) return null;
 
@@ -896,10 +952,7 @@ module.exports = function (RED) {
             state.buffer.push(value);
             state.timestamps.push(timestamp);
 
-            if (state.buffer.length > node.windowSize) {
-                state.buffer.shift();
-                state.timestamps.shift();
-            }
+            trimToNewest(state, node.windowSize);
 
             if (state.buffer.length < 3) {
                 return null;
@@ -1064,9 +1117,15 @@ module.exports = function (RED) {
                     if (finite.length === 0) return null;
                     state.isFrame = Array.isArray(payload) && finite.length > 1;
                     state.pending = (state.pending || 0) + finite.length;
-                    for (let i = 0; i < finite.length - 1; i++) {
-                        state.buffer.push(finite[i]);
-                        if (state.buffer.length > node.fftSize) state.buffer.shift();
+                    // Append all but the last sample, then cut to the newest fftSize
+                    // once: O(frame + fftSize). (A shift() per sample made a frame
+                    // cost O(frame · fftSize) — seconds per message at 256k.)
+                    const keep = finite.length - 1;
+                    if (keep >= node.fftSize) {
+                        state.buffer = finite.slice(keep - node.fftSize, keep);
+                    } else if (keep > 0) {
+                        for (let i = 0; i < keep; i++) state.buffer.push(finite[i]);
+                        trimToNewest(state, node.fftSize);
                     }
                     return { last: finite[finite.length - 1] };
                 };
