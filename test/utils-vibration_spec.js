@@ -83,6 +83,39 @@ describe("utils/vibration", function () {
         });
     });
 
+    describe("isoEvaluationBand / bandResolution", function () {
+        it("uses 2–1000 Hz below 600 r/min and 10–1000 Hz otherwise", function () {
+            expect(vibration.isoEvaluationBand(300)).toEqual({ low: 2, high: 1000, note: null });
+            expect(vibration.isoEvaluationBand(599)).toMatchObject({ low: 2, high: 1000 });
+            expect(vibration.isoEvaluationBand(600)).toEqual({ low: 10, high: 1000, note: null });
+            expect(vibration.isoEvaluationBand(3000)).toMatchObject({ low: 10 });
+        });
+
+        it("keeps the 10 Hz edge when the speed is unknown", function () {
+            [0, undefined, null, NaN, -5, Infinity, "abc"].forEach(function (rpm) {
+                expect(vibration.isoEvaluationBand(rpm).low).toBe(10);
+            });
+        });
+
+        it("notes speeds below the 120 r/min the standard covers", function () {
+            const band = vibration.isoEvaluationBand(60);
+            expect(band.low).toBe(2);
+            expect(band.note).toMatch(/120 r\/min/);
+        });
+
+        it("says whether a frame resolves the band edge and how long it has to be", function () {
+            // 2560 Hz: 2048 samples = 1.25 Hz bins (resolves 2 Hz), 1024 = 2.5 Hz bins (does not)
+            expect(vibration.bandResolution(2048, 2560, 2)).toEqual({
+                resolved: true,
+                binWidth: 1.25,
+                minSamples: 2048
+            });
+            expect(vibration.bandResolution(1024, 2560, 2)).toMatchObject({ resolved: false, minSamples: 2048 });
+            expect(vibration.bandResolution(256, 2560, 10).resolved).toBe(true);
+            expect(vibration.bandResolution(0, 2560, 2).resolved).toBe(false);
+        });
+    });
+
     describe("normalQuantile / zScoreForConfidence", function () {
         it("reproduces the standard z-scores", function () {
             expect(vibration.zScoreForConfidence(0.95)).toBeCloseTo(1.95996, 4);

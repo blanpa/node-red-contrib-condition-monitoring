@@ -7,7 +7,8 @@
 "use strict";
 
 /**
- * Vibration-severity zone tables (RMS velocity in mm/s, 10–1000 Hz band).
+ * Vibration-severity zone tables (RMS velocity in mm/s, over the evaluation
+ * band of isoEvaluationBand(): 10–1000 Hz, or 2–1000 Hz below 600 r/min).
  *
  * `group*` entries follow ISO 20816-3 (successor of ISO 10816-3; Table A.1 of
  * ISO 10816-3:2009 carried into the 2022 edition) for industrial machines with
@@ -81,6 +82,58 @@ const DEFAULT_MACHINE_CLASS = "group2_rigid";
 /** Evaluation band the standard prescribes for broadband velocity, in Hz. */
 const ISO_BAND_LOW_HZ = 10;
 const ISO_BAND_HIGH_HZ = 1000;
+/**
+ * ISO 10816-3 / 20816-3 measure machines running at 120–600 r/min over
+ * 2–1000 Hz instead: their 1X line (2–10 Hz) would otherwise fall below the
+ * band and a slow machine read "zone A" whatever it does.
+ */
+const ISO_BAND_LOW_HZ_SLOW = 2;
+const ISO_SLOW_MACHINE_RPM = 600;
+const ISO_MIN_RPM = 120;
+
+/**
+ * Evaluation band for a machine speed.
+ *
+ * Below 600 r/min the lower edge is 2 Hz; at or above it — and whenever the
+ * speed is unknown (0 / not finite), which keeps the old behaviour — 10 Hz.
+ * Below 120 r/min the machine is outside the scope of ISO 20816-3; the 2 Hz
+ * band is still used and a note says so.
+ *
+ * @param {number} shaftSpeedRpm - shaft speed in r/min, 0 = unknown
+ * @returns {{low:number, high:number, note:(string|null)}}
+ */
+function isoEvaluationBand(shaftSpeedRpm) {
+    const rpm = Number(shaftSpeedRpm);
+    if (!(rpm > 0) || !Number.isFinite(rpm) || rpm >= ISO_SLOW_MACHINE_RPM) {
+        return { low: ISO_BAND_LOW_HZ, high: ISO_BAND_HIGH_HZ, note: null };
+    }
+    return {
+        low: ISO_BAND_LOW_HZ_SLOW,
+        high: ISO_BAND_HIGH_HZ,
+        note:
+            rpm < ISO_MIN_RPM
+                ? "Shaft speed " + rpm + " r/min is below the 120 r/min ISO 20816-3 covers; zones are indicative only"
+                : null
+    };
+}
+
+/**
+ * Whether an FFT of `frameLength` samples at `samplingRate` resolves a band
+ * whose lower edge is `fLow`: the bin width must not exceed the edge, or a
+ * line at the edge shares its bin with DC (removed with the mean) and reads
+ * low. Also returns the shortest power-of-two frame that would resolve it.
+ *
+ * @returns {{resolved:boolean, binWidth:number, minSamples:number}}
+ */
+function bandResolution(frameLength, samplingRate, fLow) {
+    if (!(frameLength > 0) || !(samplingRate > 0) || !(fLow > 0)) {
+        return { resolved: false, binWidth: NaN, minSamples: NaN };
+    }
+    const binWidth = samplingRate / frameLength;
+    let minSamples = 1;
+    while (samplingRate / minSamples > fLow) minSamples *= 2;
+    return { resolved: binWidth <= fLow, binWidth: binWidth, minSamples: minSamples };
+}
 
 /**
  * Rate an RMS velocity against the zone table of a machine class.
@@ -284,6 +337,10 @@ module.exports = {
     DEFAULT_MACHINE_CLASS,
     ISO_BAND_LOW_HZ,
     ISO_BAND_HIGH_HZ,
+    ISO_BAND_LOW_HZ_SLOW,
+    ISO_SLOW_MACHINE_RPM,
+    isoEvaluationBand,
+    bandResolution,
     evaluateVibrationSeverity,
     bearingFaultFrequencies,
     velocityRmsFromAccelerationSpectrum,
